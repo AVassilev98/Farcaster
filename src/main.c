@@ -429,7 +429,7 @@ int main(void) {
             .format = VK_FORMAT_B8G8R8A8_SRGB,
             .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
         },
-        .mode = VK_PRESENT_MODE_IMMEDIATE_KHR
+        .mode = VK_PRESENT_MODE_FIFO_KHR
     };
     chosenDevice = deviceInfos.ptr[0].handle;
     PH_CHECK(PH_LOG_ERROR, ph_device_window_attach(chosenDevice, hWindow, presentOptions));
