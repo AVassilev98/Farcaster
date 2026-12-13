@@ -70,7 +70,22 @@ typedef struct ScenePipelines {
     PhPipeline bloomDown;       /* one level of the bloom chain from the level above */
     PhPipeline bloomUp;         /* adds a level onto the one above it */
     PhPipeline tonemap;         /* colour + bloom, mapped to the swapchain */
+    PhPipeline taa;             /* colour + history -> anti-aliased colour */
 } ScenePipelines;
+
+/* Temporal anti-aliasing: the projection shifts by a sub-pixel offset each frame (a
+ * repeating Halton sequence) and the frames are blended over time. */
+#define TAA_ENABLED         1
+#define TAA_JITTER_SAMPLES  8
+#define TAA_CURRENT_WEIGHT  0.1f    /* share of each new frame: lower is smoother but slower to react */
+/* History is the TAA target of the other frame in flight; matches Photon's frame count. */
+#define TAA_HISTORY_FRAMES  2
+
+typedef struct TaaPushData {
+    uint64_t frameAddress;
+    float currentWeight;
+    uint32_t historyValid;
+} TaaPushData;
 
 /* Bloom: a chain of BLOOM_LEVELS targets, each half the size of the one before,
  * starting at half resolution. */
@@ -109,6 +124,8 @@ typedef struct FrameTargets {
     PhPerFrameResourceHandle color;         /* HDR: composited scene with blended surfaces */
     PhPerFrameResourceHandle bloom[BLOOM_LEVELS];
     PhPerFrameResourceHandle bloomSets;     /* BloomSets */
+    PhPerFrameResourceHandle taa;           /* HDR: anti-aliased colour; the other frame's is the history */
+    PhPerFrameResourceHandle taaSets;
     PhSampler                pointSampler;
     PhSampler                linearSampler;  /* for upsampling lower-resolution targets */
 } FrameTargets;
@@ -360,6 +377,11 @@ static PhStatus initFrameTargets(PhDeviceHandle hDevice, ScenePipelines *pipelin
         _bloom_sets_create, _bloom_sets_destroy, NULL, &pOut->bloomSets));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->bloomSets, pipelines));
 
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 1, &pOut->taa));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(PhDescriptorSet),
+        _frame_set_create, _frame_set_destroy, NULL, &pOut->taaSets));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->taaSets, &pipelines->taa));
+
     PhSamplerCreateInfo samplerInfo = {
         .magFilter    = VK_FILTER_NEAREST,
         .minFilter    = VK_FILTER_NEAREST,
@@ -385,6 +407,8 @@ typedef struct MVP {
     vec4 ambientColor;
     mat4 invProjection;
     vec4 displayParams;     /* x: display peak relative to SDR white, 1 for SDR */
+    mat4 reprojection;      /* view space -> last frame's unjittered clip space */
+    vec4 taaParams;         /* xy: projection jitter in NDC, z: frame number for noise */
 } MVP;
 
 /* Descriptor bindings: the material's textures, then the shadow map. */
@@ -413,7 +437,21 @@ typedef struct MVPData {
     PhImage skyImage;
     PhSampler skySampler;
     PhDescriptorSet skySet;
+    mat4 previousViewProj;  /* unjittered */
+    uint32_t frameNumber;
 } MVPData;
+
+static float _halton(uint32_t index, uint32_t base)
+{
+    float result = 0.0f;
+    float f      = 1.0f;
+    for (; index > 0; index /= base)
+    {
+        f      /= (float)base;
+        result += f * (float)(index % base);
+    }
+    return result;
+}
 
 static PhStatus _mvp_descriptor_create(PhDeviceHandle hDevice, void *userdata, uint32_t frameIndex, void *out)
 {
@@ -933,6 +971,30 @@ static PhStatus updateMVP(PhDeviceHandle hDevice, MVPData *pData, uint32_t frame
 
     glm_perspective(glm_rad(90.0f), (float)screenDimensions.width / (float)screenDimensions.height, 0.1f, 1000.0f, pData->mvp.projection);
     pData->mvp.projection[1][1] *= -1.0f;
+
+    /* Reprojection for TAA, from unjittered matrices on both frames. */
+    mat4 viewProj;
+    glm_mat4_mul(pData->mvp.projection, pData->mvp.view, viewProj);
+    if (pData->frameNumber == 0)
+        glm_mat4_copy(viewProj, pData->previousViewProj);
+    glm_mat4_mul(pData->previousViewProj, invView, pData->mvp.reprojection);
+    glm_mat4_copy(viewProj, pData->previousViewProj);
+
+    /* Sub-pixel jitter: shifts NDC by (jx, jy) by adding jitter * w to clip x and y. */
+    float jx = 0.0f, jy = 0.0f;
+    if (TAA_ENABLED)
+    {
+        uint32_t sample = pData->frameNumber % TAA_JITTER_SAMPLES + 1;
+        jx = (_halton(sample, 2) - 0.5f) * 2.0f / (float)screenDimensions.width;
+        jy = (_halton(sample, 3) - 0.5f) * 2.0f / (float)screenDimensions.height;
+        for (int c = 0; c < 4; c++)
+        {
+            pData->mvp.projection[c][0] += jx * pData->mvp.projection[c][3];
+            pData->mvp.projection[c][1] += jy * pData->mvp.projection[c][3];
+        }
+    }
+    glm_vec4_copy((vec4){ jx, jy, (float)(pData->frameNumber % 64), 0.0f }, pData->mvp.taaParams);
+    pData->frameNumber++;
     glm_mat4_inv(pData->mvp.projection, pData->mvp.invProjection);
 
     PhUBO *pUBO;
@@ -1101,6 +1163,79 @@ static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, P
             .count = 1, .pImageInfo = &compositeInfos[i],
         };
     return ph_device_descriptor_sets_write(device, writes, PH_NUM_ELEMS(writes));
+}
+
+/* TAA: blends this frame's colour into the history (the other frame's TAA target)
+ * and writes the result to this frame's TAA target, which is next frame's history.
+ * Expects colour as a written colour attachment and depth as read-only. */
+static PhStatus _taa_resolve(PhDeviceHandle device, VkCommandBuffer buffer, ScenePipelines *pipelines,
+                             FrameTargets *targets, PhUBO *pUbo, PhImage *depthImage, RenderTarget *color,
+                             VkExtent2D extent, RenderTarget **ppOut)
+{
+    static VkExtent2D s_historyExtent;
+    static bool       s_hasHistory;
+
+    size_t frameIndex;
+    PH_CHECK(PH_LOG_ERROR, ph_device_frame_index_get(device, &frameIndex));
+    uint32_t previousIndex = (uint32_t)((frameIndex + TAA_HISTORY_FRAMES - 1) % TAA_HISTORY_FRAMES);
+
+    RenderTarget    *output, *history;
+    PhDescriptorSet *pSet;
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->taa, (void **)&output));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get_at(device, targets->taa, previousIndex, (void **)&history));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->taaSets, (void **)&pSet));
+
+    /* The history is only usable if the last frame wrote it at this size. */
+    bool historyValid = s_hasHistory && s_historyExtent.width == extent.width && s_historyExtent.height == extent.height;
+    s_hasHistory    = true;
+    s_historyExtent = extent;
+
+    VkDescriptorImageInfo infos[3] = {
+        { targets->pointSampler, color->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { targets->linearSampler, history->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { targets->pointSampler, depthImage->defaultView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL },
+    };
+    PhDescriptorWrite writes[3];
+    for (uint32_t i = 0; i < 3; i++)
+        writes[i] = (PhDescriptorWrite){ .set = *pSet, .binding = i, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                         .count = 1, .pImageInfo = &infos[i] };
+    PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_write(device, writes, PH_NUM_ELEMS(writes)));
+
+    /* A valid history was left shader-readable by last frame's bloom and final passes;
+     * otherwise it is only made readable, and the shader ignores it. */
+    VkImageMemoryBarrier barriers[3] = {
+        _image_barrier(color->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        _image_barrier(output->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+        _image_barrier(history->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+    };
+    vkCmdPipelineBarrier(buffer,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        0, 0, NULL, 0, NULL, historyValid ? 2 : 3, barriers);
+
+    VkRenderingAttachmentInfo attachment = _color_attachment(&output->image, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    VkRenderingInfo info = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { .extent = extent }, .layerCount = 1,
+        .colorAttachmentCount = 1, .pColorAttachments = &attachment,
+    };
+    TaaPushData push = {
+        .frameAddress  = pUbo->ubo.deviceAddress,
+        .currentWeight = TAA_CURRENT_WEIGHT,
+        .historyValid  = historyValid,
+    };
+    vkCmdBeginRendering(buffer, &info);
+    _set_viewport(buffer, extent);
+    vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->taa.pipeline);
+    vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->taa.layout, 0, 1, pSet, 0, NULL);
+    vkCmdPushConstants(buffer, pipelines->taa.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    vkCmdDraw(buffer, 3, 1, 0, 0);
+    vkCmdEndRendering(buffer);
+
+    *ppOut = output;
+    return PH_SUCCESS;
 }
 
 /* Bloom, then the final pass: downsamples colour through the bloom chain, adds each
@@ -1497,7 +1632,10 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     free(blendDraws);
     vkCmdEndRendering(buffer);
 
-    PH_CHECK(PH_LOG_ERROR, _bloom_and_tonemap(device, buffer, pipelines, targets, pUbo, color, image));
+    RenderTarget *resolved = color;
+    if (TAA_ENABLED)
+        PH_CHECK(PH_LOG_ERROR, _taa_resolve(device, buffer, pipelines, targets, pUbo, depthImage, color, extent, &resolved));
+    PH_CHECK(PH_LOG_ERROR, _bloom_and_tonemap(device, buffer, pipelines, targets, pUbo, resolved, image));
     PH_VK_CHECK(PH_LOG_ERROR, vkEndCommandBuffer(buffer));
 
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1730,6 +1868,14 @@ int main(void) {
     bloomOptions.pShaders               = &bloomUpShader;
     bloomOptions.pColorBlendAttachments = &additiveBlend;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, bloomOptions, &pipelines.bloomUp));
+
+    /* TAA: full-screen into the HDR TAA target. */
+    PhShaderModule taaShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/taa.spv", &taaShader));
+    PhGraphicsPipelineOptions taaOptions = ssaoOptions;
+    taaOptions.pShaders                = &taaShader;
+    taaOptions.pColorAttachmentFormats = &hdrTargetFormat;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, taaOptions, &pipelines.taa));
 
     /* Final pass: full-screen onto the swapchain. */
     PhShaderModule tonemapShader = { 0 };

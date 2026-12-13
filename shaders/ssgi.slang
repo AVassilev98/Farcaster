@@ -46,7 +46,7 @@ float4 fragMain(FullscreenOutput input)
 
     float3 P = viewPosition(frame, input.uv, depth);
     float3 N = reconstructNormal(frame, depthTexture, input.uv, P, texel);
-    float noise = interleavedGradientNoise(input.sv_position.xy);
+    float noise = animatedNoise(frame, input.sv_position.xy);
     float3 T, B;
     basisAround(N, noise * 2.0 * PI, T, B);
 

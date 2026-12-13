@@ -66,6 +66,7 @@ set(SHADER_SOURCES
     shaders/bloom_down.slang
     shaders/bloom_up.slang
     shaders/tonemap.slang
+    shaders/taa.slang
 )
 set(SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/common.slang

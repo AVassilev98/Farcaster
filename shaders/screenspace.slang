@@ -48,6 +48,12 @@ float interleavedGradientNoise(float2 pixel)
     return frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
 }
 
+// The same noise, shifted each frame so temporal anti-aliasing averages it away.
+float animatedNoise(Frame frame, float2 pixel)
+{
+    return interleavedGradientNoise(pixel + 5.588238 * frame.taaParams.z);
+}
+
 struct FullscreenOutput
 {
     float4 sv_position : SV_Position;

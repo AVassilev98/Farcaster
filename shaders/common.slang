@@ -60,6 +60,8 @@ struct Frame
     float4 ambientColor; // rgb: constant ambient radiance, tinted by the sky
     float4x4 invProjection;
     float4 displayParams; // x: display peak relative to SDR white, 1 for SDR output
+    float4x4 reprojection; // view space -> last frame's unjittered clip space
+    float4 taaParams;      // xy: this frame's projection jitter in NDC, z: frame number for noise
 };
 
 // One triangle covering the screen; ndc runs -1..1 across it. Vertex IDs 0, 1, 2.

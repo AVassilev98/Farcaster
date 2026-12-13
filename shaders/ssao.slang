@@ -44,7 +44,7 @@ float fragMain(FullscreenOutput input)
 
     // Randomly rotated basis around the normal
     float3 T, B;
-    basisAround(N, interleavedGradientNoise(input.sv_position.xy) * 2.0 * PI, T, B);
+    basisAround(N, animatedNoise(frame, input.sv_position.xy) * 2.0 * PI, T, B);
 
     float occlusion = 0.0;
     for (uint i = 0; i < SAMPLE_COUNT; i++)
