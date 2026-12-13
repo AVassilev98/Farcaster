@@ -77,8 +77,11 @@ typedef struct ScenePipelines {
 
 /* Volumetric light: sunlight scattered by the air, shadowed by the shadow map. */
 #define VOLUMETRIC_ENABLED      1
-#define VOLUMETRIC_DENSITY      0.01f   /* scattering per metre: higher is hazier */
-#define VOLUMETRIC_ANISOTROPY   0.6f    /* 0 scatters evenly; towards 1, shafts glow looking towards the sun */
+#define VOLUMETRIC_DENSITY      0.01f   /* scattering per metre: higher is hazier and dims distant surfaces */
+#define VOLUMETRIC_ANISOTROPY   0.7f    /* 0 scatters evenly; towards 1, shafts glow looking towards the sun */
+/* Brightens the shafts without thickening the air: an artistic boost over the
+ * physical 1, which would need much denser (and darker) air for the same beams. */
+#define VOLUMETRIC_SUN_INTENSITY 3.0f
 #define VOLUMETRIC_MAX_DISTANCE 80.0f   /* metres marched where a ray hits the sky */
 #define VOLUMETRIC_STEPS        32
 #define VOLUMETRIC_DIVISOR      2       /* 1 full resolution, 2 half */
@@ -89,6 +92,8 @@ typedef struct VolumetricPushData {
     float anisotropy;
     float maxDistance;
     uint32_t stepCount;
+    float sunIntensity;
+    float _pad;
 } VolumetricPushData;
 
 /* Temporal anti-aliasing: the projection shifts by a sub-pixel offset each frame (a
@@ -1941,6 +1946,7 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
             .anisotropy   = VOLUMETRIC_ANISOTROPY,
             .maxDistance  = VOLUMETRIC_MAX_DISTANCE,
             .stepCount    = VOLUMETRIC_STEPS,
+            .sunIntensity = VOLUMETRIC_SUN_INTENSITY,
         };
         vkCmdBeginRendering(buffer, &volumetricInfo);
         _set_viewport(buffer, volumetricExtent);

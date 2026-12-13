@@ -13,6 +13,8 @@ struct VolumetricPushData
     float anisotropy;  // Henyey-Greenstein g: 0 scatters evenly, towards 1 mostly forwards
     float maxDistance; // metres marched, for rays that hit the sky
     uint stepCount;
+    float sunIntensity; // scales sunlight scattered by the air, without thickening it
+    float _pad;
 };
 
 [[vk::push_constant]]
@@ -59,7 +61,7 @@ float4 fragMain(FullscreenOutput input)
 
     float sigma = pushData.density;
     float stepLength = distance / float(pushData.stepCount);
-    float3 sunScatter = frame.sunColor.rgb * henyeyGreenstein(dot(direction, normalize(frame.sunDirection.xyz)), pushData.anisotropy);
+    float3 sunScatter = frame.sunColor.rgb * pushData.sunIntensity * henyeyGreenstein(dot(direction, normalize(frame.sunDirection.xyz)), pushData.anisotropy);
     // Uniform ambient light scatters the same in every direction: 1 / (4 pi) over 4 pi.
     float3 ambientScatter = frame.ambientColor.rgb / (4.0 * PI);
 
