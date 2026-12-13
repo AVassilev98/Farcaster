@@ -15,9 +15,10 @@ struct Frame
     float4x4 projection;
     float4 cameraPosition;
     float4 sunDirection; // xyz: direction towards the sun
-    float4 sunColor;     // rgb: radiance, w: ambient intensity
+    float4 sunColor;     // rgb: radiance
     float4x4 lightViewProj;
     float4 shadowParams; // x: shadow map texel size in world units, y: 1 / shadow map resolution
+    float4 ambientColor; // rgb: constant ambient radiance, tinted by the sky
 };
 
 struct PushData
@@ -62,7 +63,6 @@ struct VertexOutput
     float2 texCoord : TEXCOORD;
 };
 
-static const float PI = 3.14159265359;
 
 [shader("vertex")]
 VertexOutput vertMain(uint vertexID: SV_VertexID)
@@ -138,14 +138,6 @@ float sunVisibility(Frame frame, float3 worldPosition, float3 geometricNormal, f
     return sum / 9.0;
 }
 
-// Narkowicz's ACES fit; input is linear HDR, output linear [0, 1].
-// The fit expects its input pre-scaled by 0.6.
-float3 tonemapACES(float3 x)
-{
-    x *= 0.6;
-    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
-}
-
 [shader("fragment")]
 float4 fragMain(VertexOutput input, bool isFrontFace: SV_IsFrontFace)
     : SV_Target
@@ -214,7 +206,7 @@ float4 fragMain(VertexOutput input, bool isFrontFace: SV_IsFrontFace)
     // Constant ambient until there is image-based lighting
     float3 ambientDiffuse = baseColor.rgb * (1.0 - metallic);
     float3 ambientSpecular = f0 * (1.0 - roughness * 0.5);
-    color += (ambientDiffuse + ambientSpecular) * frame.sunColor.w;
+    color += (ambientDiffuse + ambientSpecular) * frame.ambientColor.rgb;
     color += pushData.emissive.rgb;
 
     return float4(tonemapACES(color), opacity);

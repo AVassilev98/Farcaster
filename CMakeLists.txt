@@ -58,6 +58,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 set(SHADER_SOURCES
     shaders/triangle.slang
     shaders/shadow.slang
+    shaders/sky.slang
 )
 set(SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/common.slang

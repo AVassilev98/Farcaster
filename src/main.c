@@ -2,6 +2,7 @@
 #include "cglm/types.h"
 #include "cglm/clipspace/ortho_rh_zo.h"
 #include "photon/photon_device.h"
+#include "photon/photon_image.h"
 #include "photon/photon_log.h"
 #include "photon/photon_mesh.h"
 #include "photon/photon_pipeline.h"
@@ -58,19 +59,37 @@ typedef struct ScenePipelines {
     PhPipeline opaque;          /* back faces culled */
     PhPipeline opaqueTwoSided;  /* no culling, for double-sided materials */
     PhPipeline blend;           /* no culling, alpha blending, no depth writes */
+    PhPipeline sky;             /* full-screen sky at the far plane */
 } ScenePipelines;
 
-/* Direction towards the sun: the azimuth of the SUN node in NewSponza_Main_glTF_003.gltf,
- * raised to 75 degrees above the horizon. */
+/* Direction towards the sun when the sky image has no visible sun (or doesn't load):
+ * the azimuth of the SUN node in NewSponza_Main_glTF_003.gltf, 75 degrees up. */
 #define SUN_DIRECTION   { -0.2540f, 0.9659f, -0.0486f, 0.0f }
+/* A sky pixel this bright (radiance) or brighter counts as a visible sun. */
+#define SKY_SUN_MIN_RADIANCE 50.0f
 typedef struct ShadowPushData {
     mat4 lightViewProj;
     uint64_t deviceVertexBufferAddress;
     uint64_t _pad;
 } ShadowPushData;
 
-/* rgb: sun radiance, w: constant ambient intensity. */
-#define SUN_COLOR       { 4.5f, 4.3f, 3.9f, 0.12f }
+/* Sun radiance (w unused). */
+#define SUN_COLOR       { 8.0f, 7.6f, 6.8f, 0.0f }
+/* Constant ambient light, tinted with the sky's average colour. */
+#define AMBIENT_INTENSITY 0.12f
+
+/* Equirectangular sky; the HDRI_SKY marker in the glTF stands for this environment. */
+#define SKY_PATH        ASSET_DIR "/sponza/main_sponza/textures/kloppenheim_05_4k.hdr"
+#define SKY_INTENSITY   1.0f
+#define SKY_YAW         0.0f    /* radians */
+
+typedef struct SkyPushData {
+    mat4 invViewProj;
+    vec4 cameraPosition;
+    float intensity;
+    float yaw;
+    float _pad[2];
+} SkyPushData;
 
 static PhStatus _depth_image_create(PhDeviceHandle hDevice, void *userdata, uint32_t frameIndex, void *out)
 {
@@ -119,6 +138,7 @@ typedef struct MVP {
     vec4 sunColor;
     mat4 lightViewProj;
     vec4 shadowParams;
+    vec4 ambientColor;
 } MVP;
 
 /* Descriptor bindings: the material's textures, then the shadow map. */
@@ -143,6 +163,10 @@ typedef struct MVPData {
     PhSampler shadowSampler;
     PhBuffer lightBuffer;
     uint32_t lightCount;
+    bool hasSky;
+    PhImage skyImage;
+    PhSampler skySampler;
+    PhDescriptorSet skySet;
 } MVPData;
 
 static PhStatus _mvp_descriptor_create(PhDeviceHandle hDevice, void *userdata, uint32_t frameIndex, void *out)
@@ -200,7 +224,6 @@ static PhStatus initMVP(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *me
     glm_perspective(glm_rad(0.0f), (float)screenDimensions.width / (float)screenDimensions.height, 0.1f, 1000.0f, pOut->mvp.projection);
     pOut->mvp.projection[1][1] *= -1.0f;
 
-    glm_vec4_copy((vec4)SUN_DIRECTION, pOut->mvp.sunDirection);
     glm_vec4_copy((vec4)SUN_COLOR, pOut->mvp.sunColor);
 
     /* 1x1 stand-ins for textures a material doesn't have, matching glTF's defaults:
@@ -321,6 +344,172 @@ static PhStatus createLanternLights(PhDeviceHandle hDevice, PhMesh *mesh, MVPDat
     return PH_SUCCESS;
 }
 
+/* World direction of an equirectangular texel; the inverse of the mapping in sky.slang. */
+static void _equirect_direction(float u, float v, vec3 out)
+{
+    float phi   = 2.0f * GLM_PIf * (u - 0.5f) - SKY_YAW;
+    float theta = GLM_PIf * v;
+    float s     = sinf(theta);
+    out[0] = -s * cosf(phi);
+    out[1] = cosf(theta);
+    out[2] = -s * sinf(phi);
+}
+
+/* Finds the sun in an equirectangular sky: the brightness-weighted mean direction of
+ * the upper-hemisphere texels within half the brightness of the brightest one. */
+static bool _sky_sun_direction(const float *pixels, uint32_t width, uint32_t height, vec3 out)
+{
+    float maxLum = 0.0f;
+    for (uint32_t y = 0; y < height / 2; y++)
+        for (uint32_t x = 0; x < width; x++)
+        {
+            const float *p = &pixels[((size_t)y * width + x) * 4];
+            maxLum = fmaxf(maxLum, 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2]);
+        }
+    if (maxLum < SKY_SUN_MIN_RADIANCE)
+        return false;
+
+    vec3 sum = { 0.0f, 0.0f, 0.0f };
+    for (uint32_t y = 0; y < height / 2; y++)
+        for (uint32_t x = 0; x < width; x++)
+        {
+            const float *p   = &pixels[((size_t)y * width + x) * 4];
+            float        lum = 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
+            if (lum < 0.5f * maxLum)
+                continue;
+            vec3 dir;
+            _equirect_direction(((float)x + 0.5f) / (float)width, ((float)y + 0.5f) / (float)height, dir);
+            glm_vec3_muladds(dir, lum, sum);
+        }
+    if (glm_vec3_norm(sum) <= 0.0f)
+        return false;
+    glm_vec3_normalize_to(sum, out);
+    return true;
+}
+
+static uint16_t _float_to_half(float f)
+{
+    if (!(f > 0.0f))
+        return 0;           /* negative or NaN: radiance can't be */
+    if (f >= 65504.0f)
+        return 0x7BFF;      /* largest finite half */
+    uint32_t x;
+    memcpy(&x, &f, sizeof(x));
+    int32_t  e = (int32_t)((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t m = x & 0x7FFFFF;
+    if (e <= 0)
+    {
+        if (e < -10)
+            return 0;
+        return (uint16_t)((m | 0x800000) >> (uint32_t)(14 - e));   /* subnormal */
+    }
+    return (uint16_t)(((uint32_t)e << 10) | (m >> 13));
+}
+
+/* Loads the sky, uploads it as RGBA16F, and tints the ambient light with the average
+ * colour of the upper hemisphere. Without a sky the ambient light stays white. */
+static PhStatus loadSky(PhDeviceHandle hDevice, PhPipeline *skyPipeline, MVPData *pOut)
+{
+    glm_vec4_copy((vec4){ AMBIENT_INTENSITY, AMBIENT_INTENSITY, AMBIENT_INTENSITY, 0.0f }, pOut->mvp.ambientColor);
+    pOut->hasSky = false;
+
+    float   *pixels = NULL;
+    uint32_t width = 0, height = 0;
+    if (ph_hdr_image_load(SKY_PATH, &pixels, &width, &height) != PH_SUCCESS)
+    {
+        PH_LOG_WARN("No sky: %s didn't load", SKY_PATH);
+        return PH_SUCCESS;
+    }
+
+    size_t    texelCount = (size_t)width * height;
+    uint16_t *halves     = malloc(texelCount * 4 * sizeof(uint16_t));
+    if (!halves)
+    {
+        ph_hdr_image_free(pixels);
+        return PH_ERR_OUT_OF_MEMORY;
+    }
+
+    double sum[3] = { 0.0, 0.0, 0.0 }, weight = 0.0;
+    for (uint32_t y = 0; y < height; y++)
+    {
+        /* Rows above the horizon, weighted by the solid angle each covers. */
+        double w = y < height / 2 ? sin(((double)y + 0.5) / height * GLM_PI) : 0.0;
+        for (uint32_t x = 0; x < width; x++)
+        {
+            const float *p = &pixels[((size_t)y * width + x) * 4];
+            uint16_t    *h = &halves[((size_t)y * width + x) * 4];
+            for (int c = 0; c < 3; c++)
+            {
+                h[c] = _float_to_half(p[c]);
+                sum[c] += w * p[c];
+            }
+            h[3] = 0x3C00;  /* 1.0 */
+            weight += w;
+        }
+    }
+
+    vec3 sunDir;
+    if (_sky_sun_direction(pixels, width, height, sunDir))
+    {
+        glm_vec4_copy((vec4){ sunDir[0], sunDir[1], sunDir[2], 0.0f }, pOut->mvp.sunDirection);
+        PH_LOG_INFO("Sun from the sky: %.1f degrees up, direction (%.3f, %.3f, %.3f)",
+                    glm_deg(asinf(sunDir[1])), sunDir[0], sunDir[1], sunDir[2]);
+    }
+    else
+    {
+        PH_LOG_WARN("No sun visible in %s; using SUN_DIRECTION", SKY_PATH);
+    }
+    ph_hdr_image_free(pixels);
+
+    float avg[3] = { (float)(sum[0] / weight), (float)(sum[1] / weight), (float)(sum[2] / weight) };
+    float luminance = 0.2126f * avg[0] + 0.7152f * avg[1] + 0.0722f * avg[2];
+    if (luminance > 0.0f)
+        for (int c = 0; c < 3; c++)
+            pOut->mvp.ambientColor[c] = AMBIENT_INTENSITY * avg[c] / luminance;
+    PH_LOG_INFO("Sky: %ux%u, average upper-hemisphere radiance (%.2f, %.2f, %.2f)", width, height, avg[0], avg[1], avg[2]);
+
+    PhImageCreateInfo imageInfo = {
+        .width  = width,
+        .height = height,
+        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .usage  = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+    };
+    PhStatus status = ph_device_image_create(hDevice, &imageInfo, &pOut->skyImage);
+    if (status == PH_SUCCESS)
+        status = ph_device_image_upload(hDevice, halves, (uint32_t)(texelCount * 4 * sizeof(uint16_t)), &pOut->skyImage);
+    free(halves);
+    PH_CHECK(PH_LOG_ERROR, status);
+
+    PhSamplerCreateInfo samplerInfo = {
+        .magFilter    = VK_FILTER_LINEAR,
+        .minFilter    = VK_FILTER_LINEAR,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+    };
+    PH_CHECK(PH_LOG_ERROR, ph_device_sampler_create(hDevice, &samplerInfo, &pOut->skySampler));
+
+    /* The sky never changes, so one descriptor set serves every frame. */
+    PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_allocate(hDevice, skyPipeline->pSetLayouts, 1, &pOut->skySet));
+    VkDescriptorImageInfo skyImageInfo = {
+        .sampler     = pOut->skySampler,
+        .imageView   = pOut->skyImage.defaultView,
+        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    PhDescriptorWrite write = {
+        .set        = pOut->skySet,
+        .binding    = 0,
+        .type       = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .count      = 1,
+        .pImageInfo = &skyImageInfo,
+    };
+    PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_write(hDevice, &write, 1));
+
+    pOut->hasSky = true;
+    return PH_SUCCESS;
+}
+
 /* Scene-specific glow for the lantern bulbs and glass, which have no emissive data. */
 static void _material_emissive(const PhMaterial *mat, vec4 out)
 {
@@ -334,14 +523,13 @@ static void _material_emissive(const PhMaterial *mat, vec4 out)
 }
 
 /* Orthographic sun camera covering the whole mesh. */
-static void _light_view_proj(const PhMesh *mesh, mat4 out, float *pTexelWorldSize)
+static void _light_view_proj(const PhMesh *mesh, const vec4 sunDirection, mat4 out, float *pTexelWorldSize)
 {
     vec3 center;
     glm_vec3_center((float *)mesh->boundsMin, (float *)mesh->boundsMax, center);
     float radius = glm_vec3_distance((float *)mesh->boundsMin, (float *)mesh->boundsMax) * 0.5f;
 
-    vec4 sun = SUN_DIRECTION;
-    vec3 toSun = { sun[0], sun[1], sun[2] };
+    vec3 toSun = { sunDirection[0], sunDirection[1], sunDirection[2] };
     glm_vec3_normalize(toSun);
     vec3 eye;
     glm_vec3_scale(toSun, radius * 2.0f, eye);
@@ -376,7 +564,7 @@ static void _light_view_proj(const PhMesh *mesh, mat4 out, float *pTexelWorldSiz
 static PhStatus renderShadowMap(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *mesh, MVPData *pOut)
 {
     float texelWorldSize;
-    _light_view_proj(mesh, pOut->mvp.lightViewProj, &texelWorldSize);
+    _light_view_proj(mesh, pOut->mvp.sunDirection, pOut->mvp.lightViewProj, &texelWorldSize);
     glm_vec4_copy((vec4){ texelWorldSize, 1.0f / (float)SHADOW_MAP_SIZE, 0.0f, 0.0f }, pOut->mvp.shadowParams);
     PH_LOG_INFO("Shadow map: %dx%d, %.1f cm per texel", SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, texelWorldSize * 100.0f);
 
@@ -680,6 +868,23 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, PhMesh
         PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, pipeline, &bound, mesh, s, &pushData));
     }
 
+    /* Sky behind everything opaque: it's drawn at the far plane and only passes the
+     * depth test where nothing was drawn. Before blended surfaces, so they blend over it. */
+    if (pMVP->hasSky)
+    {
+        SkyPushData skyPush = { .intensity = SKY_INTENSITY, .yaw = SKY_YAW };
+        mat4 viewProj;
+        glm_mat4_mul(pMVP->mvp.projection, pMVP->mvp.view, viewProj);
+        glm_mat4_inv(viewProj, skyPush.invViewProj);
+        glm_vec4_copy(pMVP->mvp.cameraPosition, skyPush.cameraPosition);
+
+        vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->sky.pipeline);
+        bound = &pipelines->sky;
+        vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->sky.layout, 0, 1, &pMVP->skySet, 0, NULL);
+        vkCmdPushConstants(buffer, pipelines->sky.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(skyPush), &skyPush);
+        vkCmdDraw(buffer, 3, 1, 0, 0);
+    }
+
     qsort(blendDraws, blendCount, sizeof(BlendDraw), _blend_draw_far_first);
     for (uint32_t i = 0; i < blendCount; i++)
         PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, &pipelines->blend, &bound, mesh, blendDraws[i].subMesh, &pushData));
@@ -829,6 +1034,23 @@ int main(void) {
     pipelineOptions.pColorBlendAttachments            = &alphaBlend;
     pipelineOptions.stencilStateInfo.depthWriteEnable = VK_FALSE;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, pipelineOptions, &pipelines.blend));
+
+    /* Sky: depth-tested against the far plane (LESS_OR_EQUAL, as it sits at depth 1),
+     * no depth writes, no vertex input. */
+    PhShaderModule skyShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/sky.spv", &skyShader));
+    PhGraphicsPipelineOptions skyOptions = PH_PIPELINE_OPTIONS_DEFAULT;
+    skyOptions.rasterStateInfo.cullMode           = VK_CULL_MODE_NONE;
+    skyOptions.stencilStateInfo.depthTestEnable   = VK_TRUE;
+    skyOptions.stencilStateInfo.depthWriteEnable  = VK_FALSE;
+    skyOptions.stencilStateInfo.depthCompareOp    = VK_COMPARE_OP_LESS_OR_EQUAL;
+    skyOptions.depthAttachmentFormat              = DEPTH_FORMAT;
+    skyOptions.pShaders                           = &skyShader;
+    skyOptions.shaderCount                        = 1;
+    skyOptions.pColorAttachmentFormats            = &colorFormat;
+    skyOptions.colorAttachmentCount               = 1;
+    skyOptions.pColorBlendAttachments             = &blendAttachment;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, skyOptions, &pipelines.sky));
     PH_CHECK(PH_LOG_ERROR, ph_device_create_staging_buffer(chosenDevice, 1024*1024*256));
     PH_CHECK(PH_LOG_ERROR, ph_mesh_create_from_file(chosenDevice, ASSET_DIR "/sponza/main_sponza/NewSponza_Main_glTF_003.gltf", &mesh));
 
@@ -853,7 +1075,10 @@ int main(void) {
     shadowOptions.shaderCount                             = 1;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, shadowOptions, &shadowPipeline));
     PH_CHECK(PH_LOG_ERROR, createLanternLights(chosenDevice, &mesh, &mvp));
-    /* Also waits for the light buffer upload. */
+    /* The sky may replace this with the direction of the sun it shows. */
+    glm_vec4_copy((vec4)SUN_DIRECTION, mvp.mvp.sunDirection);
+    PH_CHECK(PH_LOG_ERROR, loadSky(chosenDevice, &pipelines.sky, &mvp));
+    /* Also waits for the light buffer and sky uploads. */
     PH_CHECK(PH_LOG_ERROR, renderShadowMap(chosenDevice, &shadowPipeline, &mesh, &mvp));
 
     PH_CHECK(PH_LOG_ERROR, initMVP(chosenDevice, &pipelines.opaque, &mesh, &mvp));
