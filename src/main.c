@@ -66,8 +66,36 @@ typedef struct ScenePipelines {
     PhPipeline sky;             /* full-screen sky at the far plane */
     PhPipeline ssao;            /* depth -> ambient occlusion */
     PhPipeline ssgi;            /* depth + direct light -> bounce light */
-    PhPipeline composite;       /* direct + ambient * AO, tonemapped to the swapchain */
+    PhPipeline composite;       /* direct + ambient * AO + bounce, into the HDR colour target */
+    PhPipeline bloomDown;       /* one level of the bloom chain from the level above */
+    PhPipeline bloomUp;         /* adds a level onto the one above it */
+    PhPipeline tonemap;         /* colour + bloom, mapped to the swapchain */
 } ScenePipelines;
+
+/* Bloom: a chain of BLOOM_LEVELS targets, each half the size of the one before,
+ * starting at half resolution. */
+#define BLOOM_LEVELS    6
+#define BLOOM_STRENGTH  0.15f   /* fraction of light spread into the glow; 0 disables bloom */
+#define BLOOM_RADIUS    1.0f    /* upsample filter radius in texels */
+
+typedef struct BloomPushData {
+    float sourceTexel[2];
+    float radius;
+    uint32_t karisAverage;
+} BloomPushData;
+
+typedef struct TonemapPushData {
+    uint64_t frameAddress;
+    float bloomStrength;
+    float bloomLevels;
+} TonemapPushData;
+
+/* Descriptor sets for the bloom and tonemap passes, one per pass. */
+typedef struct BloomSets {
+    PhDescriptorSet down[BLOOM_LEVELS];     /* reads colour, then level i - 1 */
+    PhDescriptorSet up[BLOOM_LEVELS - 1];   /* reads level i + 1 */
+    PhDescriptorSet tonemap;
+} BloomSets;
 
 /* Per-frame render targets between the scene pass and the composite. */
 typedef struct FrameTargets {
@@ -78,6 +106,9 @@ typedef struct FrameTargets {
     PhPerFrameResourceHandle ssaoSets;      /* descriptor sets, rewritten each frame */
     PhPerFrameResourceHandle ssgiSets;
     PhPerFrameResourceHandle compositeSets;
+    PhPerFrameResourceHandle color;         /* HDR: composited scene with blended surfaces */
+    PhPerFrameResourceHandle bloom[BLOOM_LEVELS];
+    PhPerFrameResourceHandle bloomSets;     /* BloomSets */
     PhSampler                pointSampler;
     PhSampler                linearSampler;  /* for upsampling lower-resolution targets */
 } FrameTargets;
@@ -282,6 +313,26 @@ static void _frame_set_destroy(PhDeviceHandle hDevice, void *resource)
     ph_device_descriptor_sets_free(hDevice, (PhDescriptorSet *)resource, 1);
 }
 
+static PhStatus _bloom_sets_create(PhDeviceHandle hDevice, void *userdata, uint32_t frameIndex, void *out)
+{
+    (void)frameIndex;
+    ScenePipelines *pipelines = (ScenePipelines *)userdata;
+    BloomSets      *sets      = (BloomSets *)out;
+    for (uint32_t i = 0; i < BLOOM_LEVELS; i++)
+        PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_allocate(hDevice, pipelines->bloomDown.pSetLayouts, 1, &sets->down[i]));
+    for (uint32_t i = 0; i < BLOOM_LEVELS - 1; i++)
+        PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_allocate(hDevice, pipelines->bloomUp.pSetLayouts, 1, &sets->up[i]));
+    return ph_device_descriptor_sets_allocate(hDevice, pipelines->tonemap.pSetLayouts, 1, &sets->tonemap);
+}
+
+static void _bloom_sets_destroy(PhDeviceHandle hDevice, void *resource)
+{
+    BloomSets *sets = (BloomSets *)resource;
+    ph_device_descriptor_sets_free(hDevice, sets->down, BLOOM_LEVELS);
+    ph_device_descriptor_sets_free(hDevice, sets->up, BLOOM_LEVELS - 1);
+    ph_device_descriptor_sets_free(hDevice, &sets->tonemap, 1);
+}
+
 static PhStatus initFrameTargets(PhDeviceHandle hDevice, ScenePipelines *pipelines, FrameTargets *pOut)
 {
     PhExtent2D extent;
@@ -301,6 +352,13 @@ static PhStatus initFrameTargets(PhDeviceHandle hDevice, ScenePipelines *pipelin
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(PhDescriptorSet),
         _frame_set_create, _frame_set_destroy, NULL, &pOut->compositeSets));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->compositeSets, &pipelines->composite));
+
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 1, &pOut->color));
+    for (uint32_t i = 0; i < BLOOM_LEVELS; i++)
+        PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 2u << i, &pOut->bloom[i]));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(BloomSets),
+        _bloom_sets_create, _bloom_sets_destroy, NULL, &pOut->bloomSets));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->bloomSets, pipelines));
 
     PhSamplerCreateInfo samplerInfo = {
         .magFilter    = VK_FILTER_NEAREST,
@@ -1045,15 +1103,163 @@ static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, P
     return ph_device_descriptor_sets_write(device, writes, PH_NUM_ELEMS(writes));
 }
 
+/* Bloom, then the final pass: downsamples colour through the bloom chain, adds each
+ * level back onto the one above, then mixes the result into colour and maps it to the
+ * swapchain image. Expects colour as a written colour attachment. */
+static PhStatus _bloom_and_tonemap(PhDeviceHandle device, VkCommandBuffer buffer, ScenePipelines *pipelines,
+                                   FrameTargets *targets, PhUBO *pUbo, RenderTarget *color, PhImage *image)
+{
+    RenderTarget *levels[BLOOM_LEVELS];
+    BloomSets    *sets;
+    for (uint32_t i = 0; i < BLOOM_LEVELS; i++)
+        PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->bloom[i], (void **)&levels[i]));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->bloomSets, (void **)&sets));
+
+    /* Point this frame's sets at this frame's targets. */
+    VkDescriptorImageInfo infos[2 * BLOOM_LEVELS + 1];
+    PhDescriptorWrite     writes[2 * BLOOM_LEVELS + 1];
+    uint32_t              n = 0;
+    for (uint32_t i = 0; i < BLOOM_LEVELS; i++)
+    {
+        RenderTarget *src = i == 0 ? color : levels[i - 1];
+        infos[n]  = (VkDescriptorImageInfo){ targets->linearSampler, src->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        writes[n] = (PhDescriptorWrite){ .set = sets->down[i], .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                         .count = 1, .pImageInfo = &infos[n] };
+        n++;
+    }
+    for (uint32_t i = 0; i < BLOOM_LEVELS - 1; i++)
+    {
+        infos[n]  = (VkDescriptorImageInfo){ targets->linearSampler, levels[i + 1]->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        writes[n] = (PhDescriptorWrite){ .set = sets->up[i], .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                         .count = 1, .pImageInfo = &infos[n] };
+        n++;
+    }
+    infos[n]  = (VkDescriptorImageInfo){ targets->pointSampler, color->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    writes[n] = (PhDescriptorWrite){ .set = sets->tonemap, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                     .count = 1, .pImageInfo = &infos[n] };
+    n++;
+    infos[n]  = (VkDescriptorImageInfo){ targets->linearSampler, levels[0]->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    writes[n] = (PhDescriptorWrite){ .set = sets->tonemap, .binding = 1, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                     .count = 1, .pImageInfo = &infos[n] };
+    n++;
+    PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_write(device, writes, n));
+
+    VkExtent2D extent = image->extent;
+    const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    /* Downsample: each pass reads the level above (written just before) and writes the next. */
+    for (uint32_t i = 0; i < BLOOM_LEVELS; i++)
+    {
+        RenderTarget *src = i == 0 ? color : levels[i - 1];
+        VkImageMemoryBarrier barriers[] = {
+            _image_barrier(src->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            _image_barrier(levels[i]->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+        };
+        vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            0, 0, NULL, 0, NULL, PH_NUM_ELEMS(barriers), barriers);
+
+        VkExtent2D srcExtent = _scaled_extent(extent, src->divisor);
+        VkExtent2D dstExtent = _scaled_extent(extent, levels[i]->divisor);
+        VkRenderingAttachmentInfo attachment = _color_attachment(&levels[i]->image, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+        VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { .extent = dstExtent }, .layerCount = 1,
+            .colorAttachmentCount = 1, .pColorAttachments = &attachment,
+        };
+        BloomPushData push = {
+            .sourceTexel  = { 1.0f / (float)srcExtent.width, 1.0f / (float)srcExtent.height },
+            .karisAverage = i == 0,
+        };
+        vkCmdBeginRendering(buffer, &info);
+        _set_viewport(buffer, dstExtent);
+        vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->bloomDown.pipeline);
+        vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->bloomDown.layout, 0, 1, &sets->down[i], 0, NULL);
+        vkCmdPushConstants(buffer, pipelines->bloomDown.layout, stages, 0, sizeof(push), &push);
+        vkCmdDraw(buffer, 3, 1, 0, 0);
+        vkCmdEndRendering(buffer);
+    }
+
+    /* Upsample from the smallest level, adding each onto the next larger one. */
+    for (int i = BLOOM_LEVELS - 2; i >= 0; i--)
+    {
+        RenderTarget *src = levels[i + 1];
+        RenderTarget *dst = levels[i];
+        VkImageMemoryBarrier barriers[] = {
+            _image_barrier(src->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+            _image_barrier(dst->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_SHADER_READ_BIT,
+                           VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+        };
+        vkCmdPipelineBarrier(buffer,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            0, 0, NULL, 0, NULL, PH_NUM_ELEMS(barriers), barriers);
+
+        VkExtent2D srcExtent = _scaled_extent(extent, src->divisor);
+        VkExtent2D dstExtent = _scaled_extent(extent, dst->divisor);
+        VkRenderingAttachmentInfo attachment = _color_attachment(&dst->image, VK_ATTACHMENT_LOAD_OP_LOAD);
+        VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { .extent = dstExtent }, .layerCount = 1,
+            .colorAttachmentCount = 1, .pColorAttachments = &attachment,
+        };
+        BloomPushData push = {
+            .sourceTexel = { 1.0f / (float)srcExtent.width, 1.0f / (float)srcExtent.height },
+            .radius      = BLOOM_RADIUS,
+        };
+        vkCmdBeginRendering(buffer, &info);
+        _set_viewport(buffer, dstExtent);
+        vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->bloomUp.pipeline);
+        vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->bloomUp.layout, 0, 1, &sets->up[i], 0, NULL);
+        vkCmdPushConstants(buffer, pipelines->bloomUp.layout, stages, 0, sizeof(push), &push);
+        vkCmdDraw(buffer, 3, 1, 0, 0);
+        vkCmdEndRendering(buffer);
+    }
+
+    /* Final pass onto the swapchain image. Colour is already shader-readable. */
+    VkImageMemoryBarrier finalBarriers[] = {
+        _image_barrier(levels[0]->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        _image_barrier(image->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+    };
+    vkCmdPipelineBarrier(buffer,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        0, 0, NULL, 0, NULL, PH_NUM_ELEMS(finalBarriers), finalBarriers);
+
+    VkRenderingAttachmentInfo swapchainColor = _color_attachment(image, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    VkRenderingInfo info = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { .extent = extent }, .layerCount = 1,
+        .colorAttachmentCount = 1, .pColorAttachments = &swapchainColor,
+    };
+    TonemapPushData push = {
+        .frameAddress  = pUbo->ubo.deviceAddress,
+        .bloomStrength = BLOOM_STRENGTH,
+        .bloomLevels   = (float)BLOOM_LEVELS,
+    };
+    vkCmdBeginRendering(buffer, &info);
+    _set_viewport(buffer, extent);
+    vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->tonemap.pipeline);
+    vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->tonemap.layout, 0, 1, &sets->tonemap, 0, NULL);
+    vkCmdPushConstants(buffer, pipelines->tonemap.layout, stages, 0, sizeof(push), &push);
+    vkCmdDraw(buffer, 3, 1, 0, 0);
+    vkCmdEndRendering(buffer);
+    return PH_SUCCESS;
+}
+
 /* Frame: scene pass (opaque + sky into HDR direct/ambient-response targets), SSAO and
  * SSGI from depth (and direct light), composite (direct + response * (ambient * AO +
- * bounce), tonemapped) into the swapchain image, then the blended surfaces on top. */
+ * bounce)) into the HDR colour target with the blended surfaces on top, then bloom
+ * and the final pass to the swapchain image. */
 PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameTargets *targets, PhMesh *mesh, PhImage *image, PhImage *depthImage, PhSemaphore *pWait, PhSemaphore *pSignal, MVPData *pMVP)
 {
     PhCommandBuffer buffer = { 0 };
     PhSemaphore finishedSemaphore = { 0 };
     PhUBO *pUbo = NULL;
-    RenderTarget *direct, *ambient, *ao, *gi;
+    RenderTarget *direct, *ambient, *ao, *gi, *color;
     PhDescriptorSet *pSsaoSet, *pSsgiSet, *pCompositeSet;
 
     PH_CHECK(PH_LOG_ERROR, ph_ubo_per_frame_get(device, &pMVP->perFrameMVPUBO, &pUbo));
@@ -1061,6 +1267,7 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ambient, (void **)&ambient));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ao, (void **)&ao));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->gi, (void **)&gi));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->color, (void **)&color));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ssaoSets, (void **)&pSsaoSet));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ssgiSets, (void **)&pSsgiSet));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->compositeSets, (void **)&pCompositeSet));
@@ -1244,7 +1451,7 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         _image_barrier(ao->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-        _image_barrier(image->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        _image_barrier(color->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
     };
     vkCmdPipelineBarrier(buffer,
@@ -1252,7 +1459,7 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         0, 0, NULL, 0, NULL, PH_NUM_ELEMS(compositeBarriers), compositeBarriers);
 
-    VkRenderingAttachmentInfo swapchainColor = _color_attachment(image, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    VkRenderingAttachmentInfo colorAttachment = _color_attachment(&color->image, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
     /* Depth stays read-only: blended surfaces test against it without writing. */
     VkRenderingAttachmentInfo readOnlyDepth = {
         .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -1266,7 +1473,7 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
         .renderArea           = { .extent = extent },
         .layerCount           = 1,
         .colorAttachmentCount = 1,
-        .pColorAttachments    = &swapchainColor,
+        .pColorAttachments    = &colorAttachment,
         .pDepthAttachment     = &readOnlyDepth,
     };
     vkCmdBeginRendering(buffer, &finalInfo);
@@ -1288,8 +1495,9 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
         PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, &pipelines->blend, &bound, mesh, blendDraws[i].subMesh,
                                                blendDraws[i].lod, &pushData));
     free(blendDraws);
-
     vkCmdEndRendering(buffer);
+
+    PH_CHECK(PH_LOG_ERROR, _bloom_and_tonemap(device, buffer, pipelines, targets, pUbo, color, image));
     PH_VK_CHECK(PH_LOG_ERROR, vkEndCommandBuffer(buffer));
 
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1437,11 +1645,12 @@ int main(void) {
     alphaBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     alphaBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     alphaBlend.alphaBlendOp        = VK_BLEND_OP_ADD;
-    /* Blended surfaces are forward-shaded onto the composited swapchain image. */
+    /* Blended surfaces are forward-shaded onto the composited HDR colour target. */
+    VkFormat hdrTargetFormat = HDR_FORMAT;
     PhShaderModule forwardShader = { 0 };
     PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/forward.spv", &forwardShader));
     pipelineOptions.pShaders                          = &forwardShader;
-    pipelineOptions.pColorAttachmentFormats           = &colorFormat;
+    pipelineOptions.pColorAttachmentFormats           = &hdrTargetFormat;
     pipelineOptions.colorAttachmentCount              = 1;
     pipelineOptions.pColorBlendAttachments            = &alphaBlend;
     pipelineOptions.stencilStateInfo.depthWriteEnable = VK_FALSE;
@@ -1486,7 +1695,7 @@ int main(void) {
     ssgiOptions.pColorAttachmentFormats = &giFormat;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, ssgiOptions, &pipelines.ssgi));
 
-    /* Composite: full-screen onto the swapchain. Shares its rendering pass with the
+    /* Composite: full-screen onto the HDR colour target. Shares its rendering pass with the
      * blended surfaces, so it declares the (read-only) depth attachment, untested. */
     PhShaderModule compositeShader = { 0 };
     PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/composite.spv", &compositeShader));
@@ -1495,10 +1704,40 @@ int main(void) {
     compositeOptions.depthAttachmentFormat     = DEPTH_FORMAT;
     compositeOptions.pShaders                  = &compositeShader;
     compositeOptions.shaderCount               = 1;
-    compositeOptions.pColorAttachmentFormats   = &colorFormat;
+    compositeOptions.pColorAttachmentFormats   = &hdrTargetFormat;
     compositeOptions.colorAttachmentCount      = 1;
     compositeOptions.pColorBlendAttachments    = &blendAttachment;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, compositeOptions, &pipelines.composite));
+
+    /* Bloom chain: full-screen into HDR levels; upsampling adds onto what's there. */
+    PhShaderModule bloomDownShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/bloom_down.spv", &bloomDownShader));
+    PhGraphicsPipelineOptions bloomOptions = ssaoOptions;
+    bloomOptions.pShaders                = &bloomDownShader;
+    bloomOptions.pColorAttachmentFormats = &hdrTargetFormat;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, bloomOptions, &pipelines.bloomDown));
+
+    PhShaderModule bloomUpShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/bloom_up.spv", &bloomUpShader));
+    PhColorBlendAttachmentOptions additiveBlend = blendAttachment;
+    additiveBlend.blendEnable         = VK_TRUE;
+    additiveBlend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    additiveBlend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    additiveBlend.colorBlendOp        = VK_BLEND_OP_ADD;
+    additiveBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    additiveBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    additiveBlend.alphaBlendOp        = VK_BLEND_OP_ADD;
+    bloomOptions.pShaders               = &bloomUpShader;
+    bloomOptions.pColorBlendAttachments = &additiveBlend;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, bloomOptions, &pipelines.bloomUp));
+
+    /* Final pass: full-screen onto the swapchain. */
+    PhShaderModule tonemapShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/tonemap.spv", &tonemapShader));
+    PhGraphicsPipelineOptions tonemapOptions = ssaoOptions;
+    tonemapOptions.pShaders                = &tonemapShader;
+    tonemapOptions.pColorAttachmentFormats = &colorFormat;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, tonemapOptions, &pipelines.tonemap));
     PH_CHECK(PH_LOG_ERROR, ph_device_create_staging_buffer(chosenDevice, 1024*1024*256));
     PH_CHECK(PH_LOG_ERROR, ph_mesh_create_from_file(chosenDevice, ASSET_DIR "/sponza/main_sponza/NewSponza_Main_glTF_003.gltf", &mesh));
 

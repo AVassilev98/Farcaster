@@ -63,11 +63,15 @@ set(SHADER_SOURCES
     shaders/ssao.slang
     shaders/composite.slang
     shaders/ssgi.slang
+    shaders/bloom_down.slang
+    shaders/bloom_up.slang
+    shaders/tonemap.slang
 )
 set(SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/common.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/shading.slang
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/screenspace.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/bloom.slang
 )
 
 set(SHADER_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/shaders)
