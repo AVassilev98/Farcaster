@@ -19,6 +19,8 @@
 #include <math.h>
 
 #define DEPTH_FORMAT VK_FORMAT_D32_SFLOAT
+#define HDR_FORMAT   VK_FORMAT_R16G16B16A16_SFLOAT
+#define AO_FORMAT    VK_FORMAT_R8_UNORM
 #define SHADOW_FORMAT VK_FORMAT_D32_SFLOAT
 #define SHADOW_MAP_SIZE 4096
 
@@ -60,7 +62,19 @@ typedef struct ScenePipelines {
     PhPipeline opaqueTwoSided;  /* no culling, for double-sided materials */
     PhPipeline blend;           /* no culling, alpha blending, no depth writes */
     PhPipeline sky;             /* full-screen sky at the far plane */
+    PhPipeline ssao;            /* depth -> ambient occlusion */
+    PhPipeline composite;       /* direct + ambient * AO, tonemapped to the swapchain */
 } ScenePipelines;
+
+/* Per-frame render targets between the scene pass and the composite. */
+typedef struct FrameTargets {
+    PhPerFrameResourceHandle direct;        /* HDR: sun, point lights, emission, sky */
+    PhPerFrameResourceHandle ambient;       /* HDR: ambient light, before AO */
+    PhPerFrameResourceHandle ao;            /* ambient occlusion */
+    PhPerFrameResourceHandle ssaoSets;      /* descriptor sets, rewritten each frame */
+    PhPerFrameResourceHandle compositeSets;
+    PhSampler                pointSampler;
+} FrameTargets;
 
 /* Direction towards the sun when the sky image has no visible sun (or doesn't load):
  * the azimuth of the SUN node in NewSponza_Main_glTF_003.gltf, 75 degrees up. */
@@ -77,6 +91,26 @@ typedef struct ShadowPushData {
 #define SUN_COLOR       { 8.0f, 7.6f, 6.8f, 0.0f }
 /* Constant ambient light, tinted with the sky's average colour. */
 #define AMBIENT_INTENSITY 0.12f
+
+/* Screen-space ambient occlusion. */
+#define SSAO_RADIUS     0.5f    /* metres searched around each point */
+#define SSAO_BIAS       0.02f   /* metres; avoids self-occlusion on flat surfaces */
+#define SSAO_POWER      1.5f    /* contrast */
+#define AO_STRENGTH     1.0f    /* 0 disables AO, 1 applies it fully */
+
+typedef struct SsaoPushData {
+    uint64_t frameAddress;
+    float radius;
+    float bias;
+    float power;
+    uint32_t _pad;
+} SsaoPushData;
+
+typedef struct CompositePushData {
+    uint64_t frameAddress;
+    float aoStrength;
+    uint32_t _pad;
+} CompositePushData;
 
 /* Equirectangular sky; the HDRI_SKY marker in the glTF stands for this environment. */
 #define SKY_PATH        ASSET_DIR "/sponza/main_sponza/textures/kloppenheim_05_4k.hdr"
@@ -101,7 +135,7 @@ static PhStatus _depth_image_create(PhDeviceHandle hDevice, void *userdata, uint
         .width  = pExtent->width,
         .height = pExtent->height,
         .format = DEPTH_FORMAT,
-        .usage  = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        .usage  = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
     };
     return ph_device_image_create(hDevice, &info, pImage);
@@ -123,10 +157,108 @@ static PhStatus _depth_image_recreate(PhDeviceHandle hDevice, void *userdata, vo
         .width  = newExtent.width,
         .height = newExtent.height,
         .format = DEPTH_FORMAT,
-        .usage  = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        .usage  = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
     };
     return ph_device_image_create(hDevice, &info, pImage);
+}
+
+/* A swapchain-sized image that keeps its own format, as Photon's resize callback
+ * receives no user data. */
+typedef struct RenderTarget {
+    PhImage           image;
+    VkFormat          format;
+    VkImageUsageFlags usage;
+} RenderTarget;
+
+typedef struct RenderTargetParams {
+    PhExtent2D        extent;
+    VkFormat          format;
+    VkImageUsageFlags usage;
+} RenderTargetParams;
+
+static PhStatus _render_target_make(PhDeviceHandle hDevice, PhExtent2D extent, RenderTarget *pTarget)
+{
+    PhImageCreateInfo info = {
+        .width  = extent.width,
+        .height = extent.height,
+        .format = pTarget->format,
+        .usage  = pTarget->usage,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+    };
+    return ph_device_image_create(hDevice, &info, &pTarget->image);
+}
+
+static PhStatus _render_target_create(PhDeviceHandle hDevice, void *userdata, uint32_t frameIndex, void *out)
+{
+    (void)frameIndex;
+    const RenderTargetParams *params  = (const RenderTargetParams *)userdata;
+    RenderTarget             *pTarget = (RenderTarget *)out;
+    pTarget->format = params->format;
+    pTarget->usage  = params->usage;
+    return _render_target_make(hDevice, params->extent, pTarget);
+}
+
+static void _render_target_destroy(PhDeviceHandle hDevice, void *resource)
+{
+    ph_device_image_destroy(hDevice, &((RenderTarget *)resource)->image);
+}
+
+static PhStatus _render_target_recreate(PhDeviceHandle hDevice, void *userdata, void *resource, PhExtent2D newExtent)
+{
+    (void)userdata;
+    RenderTarget *pTarget = (RenderTarget *)resource;
+    ph_device_image_destroy(hDevice, &pTarget->image);
+    return _render_target_make(hDevice, newExtent, pTarget);
+}
+
+static PhStatus _render_target_register(PhDeviceHandle hDevice, PhExtent2D extent, VkFormat format, PhPerFrameResourceHandle *pHandle)
+{
+    RenderTargetParams params = {
+        .extent = extent,
+        .format = format,
+        .usage  = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+    };
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(RenderTarget),
+        _render_target_create, _render_target_destroy, _render_target_recreate, pHandle));
+    return ph_device_per_frame_create(hDevice, *pHandle, &params);
+}
+
+/* A descriptor set per frame in flight, from the given pipeline's layout. */
+static PhStatus _frame_set_create(PhDeviceHandle hDevice, void *userdata, uint32_t frameIndex, void *out)
+{
+    (void)frameIndex;
+    return ph_device_descriptor_sets_allocate(hDevice, ((PhPipeline *)userdata)->pSetLayouts, 1, (PhDescriptorSet *)out);
+}
+
+static void _frame_set_destroy(PhDeviceHandle hDevice, void *resource)
+{
+    ph_device_descriptor_sets_free(hDevice, (PhDescriptorSet *)resource, 1);
+}
+
+static PhStatus initFrameTargets(PhDeviceHandle hDevice, ScenePipelines *pipelines, FrameTargets *pOut)
+{
+    PhExtent2D extent;
+    PH_CHECK(PH_LOG_ERROR, ph_device_extent_get(hDevice, &extent));
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, &pOut->direct));
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, &pOut->ambient));
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, AO_FORMAT, &pOut->ao));
+
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(PhDescriptorSet),
+        _frame_set_create, _frame_set_destroy, NULL, &pOut->ssaoSets));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->ssaoSets, &pipelines->ssao));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(PhDescriptorSet),
+        _frame_set_create, _frame_set_destroy, NULL, &pOut->compositeSets));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->compositeSets, &pipelines->composite));
+
+    PhSamplerCreateInfo samplerInfo = {
+        .magFilter    = VK_FILTER_NEAREST,
+        .minFilter    = VK_FILTER_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+    };
+    return ph_device_sampler_create(hDevice, &samplerInfo, &pOut->pointSampler);
 }
 
 typedef struct MVP {
@@ -139,6 +271,7 @@ typedef struct MVP {
     mat4 lightViewProj;
     vec4 shadowParams;
     vec4 ambientColor;
+    mat4 invProjection;
 } MVP;
 
 /* Descriptor bindings: the material's textures, then the shadow map. */
@@ -687,6 +820,7 @@ static PhStatus updateMVP(PhDeviceHandle hDevice, MVPData *pData, uint32_t frame
 
     glm_perspective(glm_rad(90.0f), (float)screenDimensions.width / (float)screenDimensions.height, 0.1f, 1000.0f, pData->mvp.projection);
     pData->mvp.projection[1][1] *= -1.0f;
+    glm_mat4_inv(pData->mvp.projection, pData->mvp.invProjection);
 
     PhUBO *pUBO;
     PH_CHECK(PH_LOG_ERROR, ph_ubo_per_frame_get(hDevice, &pData->perFrameMVPUBO, &pUBO));
@@ -734,14 +868,87 @@ static int _blend_draw_far_first(const void *a, const void *b)
     return (da < db) - (da > db);
 }
 
-PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, PhMesh *mesh, PhImage *image, PhImage *depthImage, PhSemaphore *pWait, PhSemaphore *pSignal, MVPData *pMVP)
+static VkImageMemoryBarrier _image_barrier(VkImage image, VkImageAspectFlags aspect,
+                                           VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+                                           VkImageLayout oldLayout, VkImageLayout newLayout)
+{
+    return (VkImageMemoryBarrier){
+        .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask       = srcAccess,
+        .dstAccessMask       = dstAccess,
+        .oldLayout           = oldLayout,
+        .newLayout           = newLayout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image               = image,
+        .subresourceRange    = { .aspectMask = aspect, .levelCount = 1, .layerCount = 1 },
+    };
+}
+
+static VkRenderingAttachmentInfo _color_attachment(PhImage *image, VkAttachmentLoadOp loadOp)
+{
+    return (VkRenderingAttachmentInfo){
+        .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView   = image->defaultView,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp      = loadOp,
+        .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue  = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } },
+    };
+}
+
+static void _set_viewport(VkCommandBuffer buffer, VkExtent2D extent)
+{
+    VkViewport viewport = { .width = (float)extent.width, .height = (float)extent.height, .maxDepth = 1.0f };
+    vkCmdSetViewport(buffer, 0, 1, &viewport);
+    VkRect2D scissor = { .extent = extent };
+    vkCmdSetScissor(buffer, 0, 1, &scissor);
+}
+
+/* Points this frame's SSAO and composite descriptor sets at this frame's targets. */
+static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, PhImage *depthImage,
+                                 RenderTarget *direct, RenderTarget *ambient, RenderTarget *ao,
+                                 PhDescriptorSet *pSsaoSet, PhDescriptorSet *pCompositeSet)
+{
+    VkDescriptorImageInfo depthInfo = {
+        .sampler = targets->pointSampler, .imageView = depthImage->defaultView,
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    };
+    VkDescriptorImageInfo compositeInfos[4] = {
+        { targets->pointSampler, direct->image.defaultView,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { targets->pointSampler, ambient->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { targets->pointSampler, ao->image.defaultView,      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        depthInfo,
+    };
+    PhDescriptorWrite writes[5] = {
+        { .set = *pSsaoSet, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &depthInfo },
+    };
+    for (uint32_t i = 0; i < 4; i++)
+        writes[1 + i] = (PhDescriptorWrite){
+            .set = *pCompositeSet, .binding = i, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .count = 1, .pImageInfo = &compositeInfos[i],
+        };
+    return ph_device_descriptor_sets_write(device, writes, PH_NUM_ELEMS(writes));
+}
+
+/* Frame: scene pass (opaque + sky into HDR direct/ambient targets), SSAO from depth,
+ * composite (direct + ambient * AO, tonemapped) into the swapchain image, then the
+ * blended surfaces on top. */
+PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameTargets *targets, PhMesh *mesh, PhImage *image, PhImage *depthImage, PhSemaphore *pWait, PhSemaphore *pSignal, MVPData *pMVP)
 {
     PhCommandBuffer buffer = { 0 };
-    uint32_t imageIndex = 0;
     PhSemaphore finishedSemaphore = { 0 };
     PhUBO *pUbo = NULL;
+    RenderTarget *direct, *ambient, *ao;
+    PhDescriptorSet *pSsaoSet, *pCompositeSet;
 
     PH_CHECK(PH_LOG_ERROR, ph_ubo_per_frame_get(device, &pMVP->perFrameMVPUBO, &pUbo));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->direct, (void **)&direct));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ambient, (void **)&ambient));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ao, (void **)&ao));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ssaoSets, (void **)&pSsaoSet));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->compositeSets, (void **)&pCompositeSet));
+    PH_CHECK(PH_LOG_ERROR, _post_sets_write(device, targets, depthImage, direct, ambient, ao, pSsaoSet, pCompositeSet));
 
     PushData pushData = {
         .deviceUBOAddress = pUbo->ubo.deviceAddress,
@@ -758,93 +965,52 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, PhMesh
     PH_CHECK(PH_LOG_ERROR, ph_device_command_buffer_create(device, PH_QUEUE_TYPE_GRAPHICS_BIT, 1, &buffer));
     PH_VK_CHECK(PH_LOG_ERROR, vkBeginCommandBuffer(buffer, &beginInfo));
 
-    VkImageMemoryBarrier barriers[] = {
-        {
-            .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask       = 0,
-            .dstAccessMask       = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            .oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout           = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image               = image->image,
-            .subresourceRange    = {
-                .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                .baseMipLevel   = 0,
-                .levelCount     = 1,
-                .baseArrayLayer = 0,
-                .layerCount     = 1,
-            },
-        },
-        {
-            .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask       = 0,
-            .dstAccessMask       = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-            .oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout           = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image               = depthImage->image,
-            .subresourceRange    = {
-                .aspectMask     = VK_IMAGE_ASPECT_DEPTH_BIT,
-                .baseMipLevel   = 0,
-                .levelCount     = 1,
-                .baseArrayLayer = 0,
-                .layerCount     = 1,
-            },
-        },
+    VkExtent2D extent = image->extent;
+
+    /* ---- Scene pass ---------------------------------------------------------- */
+    VkImageMemoryBarrier sceneBarriers[] = {
+        _image_barrier(direct->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+        _image_barrier(ambient->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+        _image_barrier(depthImage->image, VK_IMAGE_ASPECT_DEPTH_BIT, 0,
+                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL),
     };
     vkCmdPipelineBarrier(buffer,
         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
-        0, 0, NULL, 0, NULL, 2, barriers);
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+        0, 0, NULL, 0, NULL, PH_NUM_ELEMS(sceneBarriers), sceneBarriers);
 
-    VkRenderingAttachmentInfo colorAttachment = {
-        .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView   = image->defaultView,
-        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
-        .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
-        .clearValue  = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } },
+    VkRenderingAttachmentInfo sceneColor[2] = {
+        _color_attachment(&direct->image, VK_ATTACHMENT_LOAD_OP_CLEAR),
+        _color_attachment(&ambient->image, VK_ATTACHMENT_LOAD_OP_CLEAR),
     };
-    VkRenderingAttachmentInfo depthAttachment = {
+    VkRenderingAttachmentInfo sceneDepth = {
         .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView   = depthImage->defaultView,
         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
         .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
-        .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
         .clearValue  = { .depthStencil = { .depth = 1.0f, .stencil = 0 } },
     };
-    VkRenderingInfo renderingInfo = {
+    VkRenderingInfo sceneInfo = {
         .sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea           = { .offset = { 0, 0 }, .extent = image->extent },
+        .renderArea           = { .extent = extent },
         .layerCount           = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments    = &colorAttachment,
-        .pDepthAttachment     = &depthAttachment,
+        .colorAttachmentCount = 2,
+        .pColorAttachments    = sceneColor,
+        .pDepthAttachment     = &sceneDepth,
     };
-
-    vkCmdBeginRendering(buffer, &renderingInfo);
-
-    VkViewport viewport = {
-        .x        = 0.0f,
-        .y        = 0.0f,
-       .width    = (float)image->extent.width,
-        .height   = (float)image->extent.height,
-        .minDepth = 0.0f,
-        .maxDepth = 1.0f,
-    };
-    vkCmdSetViewport(buffer, 0, 1, &viewport);
-
-    VkRect2D scissor = { .offset = { 0, 0 }, .extent = image->extent };
-    vkCmdSetScissor(buffer, 0, 1, &scissor);
+    vkCmdBeginRendering(buffer, &sceneInfo);
+    _set_viewport(buffer, extent);
 
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(buffer, 0, 1, &mesh->gpuVertexBuffer.buffer, &offset);
     vkCmdBindIndexBuffer(buffer, mesh->gpuIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
 
-    /* Opaque and alpha-tested surfaces first, then blended ones from far to near so
-     * each blends over what's behind it. Distances are to submesh bounds centres. */
+    /* Opaque and alpha-tested surfaces; blended ones are collected and drawn last,
+     * from far to near, so each blends over what's behind it. */
     PhPipeline *bound      = NULL;
     BlendDraw  *blendDraws = malloc(sizeof(BlendDraw) * (mesh->subMeshes.len ? mesh->subMeshes.len : 1));
     uint32_t    blendCount = 0;
@@ -868,8 +1034,7 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, PhMesh
         PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, pipeline, &bound, mesh, s, &pushData));
     }
 
-    /* Sky behind everything opaque: it's drawn at the far plane and only passes the
-     * depth test where nothing was drawn. Before blended surfaces, so they blend over it. */
+    /* Sky at the far plane: only passes the depth test where nothing was drawn. */
     if (pMVP->hasSky)
     {
         SkyPushData skyPush = { .intensity = SKY_INTENSITY, .yaw = SKY_YAW };
@@ -879,12 +1044,91 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, PhMesh
         glm_vec4_copy(pMVP->mvp.cameraPosition, skyPush.cameraPosition);
 
         vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->sky.pipeline);
-        bound = &pipelines->sky;
         vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->sky.layout, 0, 1, &pMVP->skySet, 0, NULL);
         vkCmdPushConstants(buffer, pipelines->sky.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(skyPush), &skyPush);
         vkCmdDraw(buffer, 3, 1, 0, 0);
     }
+    vkCmdEndRendering(buffer);
 
+    /* ---- SSAO ---------------------------------------------------------------- */
+    VkImageMemoryBarrier ssaoBarriers[] = {
+        _image_barrier(depthImage->image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+                       VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+        _image_barrier(ao->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+    };
+    vkCmdPipelineBarrier(buffer,
+        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        0, 0, NULL, 0, NULL, PH_NUM_ELEMS(ssaoBarriers), ssaoBarriers);
+
+    VkRenderingAttachmentInfo aoAttachment = _color_attachment(&ao->image, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    VkRenderingInfo ssaoInfo = {
+        .sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea           = { .extent = extent },
+        .layerCount           = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments    = &aoAttachment,
+    };
+    vkCmdBeginRendering(buffer, &ssaoInfo);
+    _set_viewport(buffer, extent);
+    SsaoPushData ssaoPush = {
+        .frameAddress = pUbo->ubo.deviceAddress,
+        .radius       = SSAO_RADIUS,
+        .bias         = SSAO_BIAS,
+        .power        = SSAO_POWER,
+    };
+    vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->ssao.pipeline);
+    vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->ssao.layout, 0, 1, pSsaoSet, 0, NULL);
+    vkCmdPushConstants(buffer, pipelines->ssao.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ssaoPush), &ssaoPush);
+    vkCmdDraw(buffer, 3, 1, 0, 0);
+    vkCmdEndRendering(buffer);
+
+    /* ---- Composite, then blended surfaces ------------------------------------- */
+    VkImageMemoryBarrier compositeBarriers[] = {
+        _image_barrier(direct->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        _image_barrier(ambient->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        _image_barrier(ao->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        _image_barrier(image->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+    };
+    vkCmdPipelineBarrier(buffer,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        0, 0, NULL, 0, NULL, PH_NUM_ELEMS(compositeBarriers), compositeBarriers);
+
+    VkRenderingAttachmentInfo swapchainColor = _color_attachment(image, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    /* Depth stays read-only: blended surfaces test against it without writing. */
+    VkRenderingAttachmentInfo readOnlyDepth = {
+        .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView   = depthImage->defaultView,
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp     = VK_ATTACHMENT_STORE_OP_NONE,
+    };
+    VkRenderingInfo finalInfo = {
+        .sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea           = { .extent = extent },
+        .layerCount           = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments    = &swapchainColor,
+        .pDepthAttachment     = &readOnlyDepth,
+    };
+    vkCmdBeginRendering(buffer, &finalInfo);
+    _set_viewport(buffer, extent);
+
+    CompositePushData compositePush = { .frameAddress = pUbo->ubo.deviceAddress, .aoStrength = AO_STRENGTH };
+    vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->composite.pipeline);
+    vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->composite.layout, 0, 1, pCompositeSet, 0, NULL);
+    vkCmdPushConstants(buffer, pipelines->composite.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(compositePush), &compositePush);
+    vkCmdDraw(buffer, 3, 1, 0, 0);
+
+    bound = NULL;
     qsort(blendDraws, blendCount, sizeof(BlendDraw), _blend_draw_far_first);
     for (uint32_t i = 0; i < blendCount; i++)
         PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, &pipelines->blend, &bound, mesh, blendDraws[i].subMesh, &pushData));
@@ -893,11 +1137,9 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, PhMesh
     vkCmdEndRendering(buffer);
     PH_VK_CHECK(PH_LOG_ERROR, vkEndCommandBuffer(buffer));
 
-
-    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo submitInfo = {
         .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .pNext                = NULL,
         .waitSemaphoreCount   = 1,
         .pWaitSemaphores      = pWait,
         .pWaitDstStageMask    = &waitStage,
@@ -906,10 +1148,8 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, PhMesh
         .signalSemaphoreCount = 1,
         .pSignalSemaphores    = &finishedSemaphore,
     };
+    PH_CHECK(PH_LOG_ERROR, ph_device_queue_submit(device, PH_QUEUE_TYPE_GRAPHICS_BIT, &submitInfo));
 
-    PH_CHECK(PH_LOG_ERROR, 
-        ph_device_queue_submit(device, PH_QUEUE_TYPE_GRAPHICS_BIT, &submitInfo));
-    
     *pSignal = finishedSemaphore;
     return PH_SUCCESS;
 }
@@ -926,6 +1166,7 @@ int main(void) {
     PhPipeline shadowPipeline                   = { 0 };
     PhGraphicsPipelineOptions pipelineOptions   = PH_PIPELINE_OPTIONS_DEFAULT;
     ScenePipelines pipelines                    = { 0 };
+    FrameTargets frameTargets                   = { 0 };
     PhImage presentImage                        = { 0 };
     PhPerFrameResourceHandle depthImageHandle   = 0;
     PhMesh  mesh                                = { 0 };
@@ -987,6 +1228,9 @@ int main(void) {
 
     VkFormat colorFormat = VK_FORMAT_B8G8R8A8_SRGB;
     PhColorBlendAttachmentOptions blendAttachment = PH_COLOR_BLEND_ATTACHMENT_OPTIONS_DEFAULT;
+    /* The scene pass writes two HDR targets: direct and ambient light. */
+    VkFormat sceneFormats[2] = { HDR_FORMAT, HDR_FORMAT };
+    PhColorBlendAttachmentOptions sceneBlends[2] = { blendAttachment, blendAttachment };
 
     VkVertexInputAttributeDescription vertexAttributes[] = {
         { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(PhVertex, position) },
@@ -1013,9 +1257,9 @@ int main(void) {
     pipelineOptions.depthAttachmentFormat              = DEPTH_FORMAT;
     pipelineOptions.pShaders                = &triangleShader;
     pipelineOptions.shaderCount             = 1UL;
-    pipelineOptions.pColorAttachmentFormats = &colorFormat;
-    pipelineOptions.colorAttachmentCount    = 1;
-    pipelineOptions.pColorBlendAttachments  = &blendAttachment;
+    pipelineOptions.pColorAttachmentFormats = sceneFormats;
+    pipelineOptions.colorAttachmentCount    = 2;
+    pipelineOptions.pColorBlendAttachments  = sceneBlends;
 
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, pipelineOptions, &pipelines.opaque));
 
@@ -1031,6 +1275,12 @@ int main(void) {
     alphaBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     alphaBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     alphaBlend.alphaBlendOp        = VK_BLEND_OP_ADD;
+    /* Blended surfaces are forward-shaded onto the composited swapchain image. */
+    PhShaderModule forwardShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/forward.spv", &forwardShader));
+    pipelineOptions.pShaders                          = &forwardShader;
+    pipelineOptions.pColorAttachmentFormats           = &colorFormat;
+    pipelineOptions.colorAttachmentCount              = 1;
     pipelineOptions.pColorBlendAttachments            = &alphaBlend;
     pipelineOptions.stencilStateInfo.depthWriteEnable = VK_FALSE;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, pipelineOptions, &pipelines.blend));
@@ -1047,10 +1297,37 @@ int main(void) {
     skyOptions.depthAttachmentFormat              = DEPTH_FORMAT;
     skyOptions.pShaders                           = &skyShader;
     skyOptions.shaderCount                        = 1;
-    skyOptions.pColorAttachmentFormats            = &colorFormat;
-    skyOptions.colorAttachmentCount               = 1;
-    skyOptions.pColorBlendAttachments             = &blendAttachment;
+    skyOptions.pColorAttachmentFormats            = sceneFormats;
+    skyOptions.colorAttachmentCount               = 2;
+    skyOptions.pColorBlendAttachments             = sceneBlends;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, skyOptions, &pipelines.sky));
+
+    /* SSAO: full-screen, writes the AO target, no depth attachment. */
+    PhShaderModule ssaoShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/ssao.spv", &ssaoShader));
+    VkFormat aoFormat = AO_FORMAT;
+    PhGraphicsPipelineOptions ssaoOptions = PH_PIPELINE_OPTIONS_DEFAULT;
+    ssaoOptions.rasterStateInfo.cullMode  = VK_CULL_MODE_NONE;
+    ssaoOptions.pShaders                  = &ssaoShader;
+    ssaoOptions.shaderCount               = 1;
+    ssaoOptions.pColorAttachmentFormats   = &aoFormat;
+    ssaoOptions.colorAttachmentCount      = 1;
+    ssaoOptions.pColorBlendAttachments    = &blendAttachment;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, ssaoOptions, &pipelines.ssao));
+
+    /* Composite: full-screen onto the swapchain. Shares its rendering pass with the
+     * blended surfaces, so it declares the (read-only) depth attachment, untested. */
+    PhShaderModule compositeShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/composite.spv", &compositeShader));
+    PhGraphicsPipelineOptions compositeOptions = PH_PIPELINE_OPTIONS_DEFAULT;
+    compositeOptions.rasterStateInfo.cullMode  = VK_CULL_MODE_NONE;
+    compositeOptions.depthAttachmentFormat     = DEPTH_FORMAT;
+    compositeOptions.pShaders                  = &compositeShader;
+    compositeOptions.shaderCount               = 1;
+    compositeOptions.pColorAttachmentFormats   = &colorFormat;
+    compositeOptions.colorAttachmentCount      = 1;
+    compositeOptions.pColorBlendAttachments    = &blendAttachment;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, compositeOptions, &pipelines.composite));
     PH_CHECK(PH_LOG_ERROR, ph_device_create_staging_buffer(chosenDevice, 1024*1024*256));
     PH_CHECK(PH_LOG_ERROR, ph_mesh_create_from_file(chosenDevice, ASSET_DIR "/sponza/main_sponza/NewSponza_Main_glTF_003.gltf", &mesh));
 
@@ -1060,6 +1337,7 @@ int main(void) {
         ph_device_per_frame_register(chosenDevice, sizeof(PhImage),
             _depth_image_create, _depth_image_destroy, _depth_image_recreate, &depthImageHandle));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(chosenDevice, depthImageHandle, &extent));
+    PH_CHECK(PH_LOG_ERROR, initFrameTargets(chosenDevice, &pipelines, &frameTargets));
 
     PhGraphicsPipelineOptions shadowOptions = PH_PIPELINE_OPTIONS_DEFAULT;
     PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/shadow.spv", &shadowShader));
@@ -1098,7 +1376,7 @@ int main(void) {
         PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(chosenDevice, depthImageHandle, (void **)&pDepthImage));
         PH_CHECK(PH_LOG_ERROR, ph_device_camera_view_get(chosenDevice, mvp.mvp.view));
         PH_CHECK(PH_LOG_ERROR, updateMVP(chosenDevice, &mvp, frameIdx));
-        PH_CHECK(PH_LOG_ERROR, renderTriangle(chosenDevice, &pipelines, &mesh, &presentImage, pDepthImage, &presentImage.readySemaphore, &renderSemaphore, &mvp));
+        PH_CHECK(PH_LOG_ERROR, renderTriangle(chosenDevice, &pipelines, &frameTargets, &mesh, &presentImage, pDepthImage, &presentImage.readySemaphore, &renderSemaphore, &mvp));
         PH_CHECK(PH_LOG_ERROR, ph_device_present(chosenDevice, &renderSemaphore, 1UL));
         ph_window_poll_events(hWindow);
 

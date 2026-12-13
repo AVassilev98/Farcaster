@@ -59,9 +59,13 @@ set(SHADER_SOURCES
     shaders/triangle.slang
     shaders/shadow.slang
     shaders/sky.slang
+    shaders/forward.slang
+    shaders/ssao.slang
+    shaders/composite.slang
 )
 set(SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/common.slang
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/shading.slang
 )
 
 set(SHADER_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/shaders)

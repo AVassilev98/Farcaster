@@ -25,16 +25,21 @@ struct VertexOutput
 [shader("vertex")]
 VertexOutput vertMain(uint vertexID: SV_VertexID)
 {
-    float2 ndc = float2((vertexID << 1) & 2, vertexID & 2) * 2.0 - 1.0;
+    float2 ndc = fullscreenNdc(vertexID);
     VertexOutput output;
     output.sv_position = float4(ndc, 1.0, 1.0);
     output.ndc = ndc;
     return output;
 }
 
+struct SkyOutput
+{
+    float4 direct : SV_Target0;
+    float4 ambient : SV_Target1;
+};
+
 [shader("fragment")]
-float4 fragMain(VertexOutput input)
-    : SV_Target
+SkyOutput fragMain(VertexOutput input)
 {
     float4 world = mul(pushData.invViewProj, float4(input.ndc, 1.0, 1.0));
     float3 dir = normalize(world.xyz / world.w - pushData.cameraPosition.xyz);
@@ -44,5 +49,8 @@ float4 fragMain(VertexOutput input)
     float v = acos(clamp(dir.y, -1.0, 1.0)) / PI;
     // Explicit LOD: the wrap-around seam in u would otherwise pick a tiny mip
     float3 radiance = skyTexture.SampleLevel(float2(u, v), 0.0).rgb * pushData.intensity;
-    return float4(tonemapACES(radiance), 1.0);
+    SkyOutput output;
+    output.direct = float4(radiance, 1.0);
+    output.ambient = float4(0.0, 0.0, 0.0, 1.0);
+    return output;
 }
