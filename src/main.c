@@ -73,8 +73,23 @@ typedef struct ScenePipelines {
     PhPipeline taa;             /* colour + history -> anti-aliased colour */
     PhPipeline volumetric;      /* depth + shadow map -> scattered sunlight, transmittance */
     PhPipeline volumetricApply; /* blends the scattering onto colour */
+    PhPipeline ssr;             /* depth + reflectance + last frame -> reflected light */
     PhPipeline exposure;        /* bloom level + last value -> adapted average luminance */
 } ScenePipelines;
+
+/* Screen-space reflections, falling back to the sky reflection. */
+#define SSR_DIVISOR         2       /* 1 full resolution, 2 half */
+#define SSR_MAX_DISTANCE    12.0f   /* metres a reflection ray travels */
+#define SSR_THICKNESS       0.3f    /* metres a surface is assumed to extend behind its depth */
+#define SSR_MAX_ROUGHNESS   0.5f    /* rougher surfaces reflect only the sky */
+
+typedef struct SsrPushData {
+    uint64_t frameAddress;
+    float maxDistance;
+    float thickness;
+    float maxRoughness;
+    uint32_t historyValid;
+} SsrPushData;
 
 /* Auto exposure: the scene's average (log) luminance is mapped to EXPOSURE_KEY, within
  * the exposure range, adapting over time. Raise the key for a brighter image overall. */
@@ -173,6 +188,8 @@ typedef struct FrameTargets {
     PhPerFrameResourceHandle volumetric;    /* HDR, reduced resolution: scattered light, transmittance */
     PhPerFrameResourceHandle volumetricSets;
     PhPerFrameResourceHandle volumetricApplySets;
+    PhPerFrameResourceHandle ssr;           /* HDR, reduced resolution: light arriving along reflections */
+    PhPerFrameResourceHandle ssrSets;
     PhPerFrameResourceHandle exposure;      /* 1x1: adapted average log2 luminance; the other frame's is last value */
     PhDescriptorSet          currentVolumetricApplySet;  /* this frame's, while recording */
     PhSampler                pointSampler;
@@ -461,6 +478,10 @@ static PhStatus initFrameTargets(PhDeviceHandle hDevice, ScenePipelines *pipelin
         _frame_set_create, _frame_set_destroy, NULL, &pOut->volumetricApplySets));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->volumetricApplySets, &pipelines->volumetricApply));
 
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, SSR_DIVISOR, &pOut->ssr));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(PhDescriptorSet),
+        _frame_set_create, _frame_set_destroy, NULL, &pOut->ssrSets));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->ssrSets, &pipelines->ssr));
     /* A divisor this large always gives a 1x1 target. */
     PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 1u << 30, &pOut->exposure));
 
@@ -1480,7 +1501,7 @@ static void _set_viewport(VkCommandBuffer buffer, VkExtent2D extent)
 /* Points this frame's SSAO, SSGI and composite descriptor sets at this frame's targets. */
 static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, PhImage *depthImage,
                                  RenderTarget *direct, RenderTarget *ambient, RenderTarget *reflection,
-                                 RenderTarget *ao, RenderTarget *gi,
+                                 RenderTarget *ao, RenderTarget *gi, RenderTarget *ssr,
                                  PhDescriptorSet *pSsaoSet, PhDescriptorSet *pSsgiSet, PhDescriptorSet *pCompositeSet)
 {
     VkDescriptorImageInfo depthInfo = {
@@ -1490,20 +1511,21 @@ static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, P
     VkDescriptorImageInfo directInfo = {
         targets->pointSampler, direct->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
-    VkDescriptorImageInfo compositeInfos[6] = {
+    VkDescriptorImageInfo compositeInfos[7] = {
         directInfo,
         { targets->pointSampler, ambient->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { targets->pointSampler, ao->image.defaultView,      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         depthInfo,
         { targets->linearSampler, gi->image.defaultView,     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { targets->pointSampler, reflection->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { targets->linearSampler, ssr->image.defaultView,    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
     };
-    PhDescriptorWrite writes[9] = {
+    PhDescriptorWrite writes[10] = {
         { .set = *pSsaoSet, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &depthInfo },
         { .set = *pSsgiSet, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &depthInfo },
         { .set = *pSsgiSet, .binding = 1, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &directInfo },
     };
-    for (uint32_t i = 0; i < 6; i++)
+    for (uint32_t i = 0; i < 7; i++)
         writes[3 + i] = (PhDescriptorWrite){
             .set = *pCompositeSet, .binding = i, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .count = 1, .pImageInfo = &compositeInfos[i],
@@ -1511,7 +1533,7 @@ static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, P
     return ph_device_descriptor_sets_write(device, writes, PH_NUM_ELEMS(writes));
 }
 
-/* What this frame may read from the last one: TAA and exposure keep per-frame
+/* What this frame may read from the last one: TAA, SSR and exposure keep per-frame
  * targets whose other copy holds last frame's result. Unusable on the first frame
  * and after a resize, which recreates the targets. */
 typedef struct FrameHistory {
@@ -1830,7 +1852,9 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ssaoSets, (void **)&pSsaoSet));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ssgiSets, (void **)&pSsgiSet));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->compositeSets, (void **)&pCompositeSet));
-    PH_CHECK(PH_LOG_ERROR, _post_sets_write(device, targets, depthImage, direct, ambient, reflection, ao, gi,
+    RenderTarget *ssr;
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ssr, (void **)&ssr));
+    PH_CHECK(PH_LOG_ERROR, _post_sets_write(device, targets, depthImage, direct, ambient, reflection, ao, gi, ssr,
                                             pSsaoSet, pSsgiSet, pCompositeSet));
     FrameHistory history;
     PH_CHECK(PH_LOG_ERROR, _frame_history_get(device, image->extent, &history));
@@ -1958,6 +1982,8 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
 
     /* ---- SSAO and SSGI ------------------------------------------------------- */
     VkImageMemoryBarrier ssaoBarriers[] = {
+        _image_barrier(reflection->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         _image_barrier(direct->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         _image_barrier(gi->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -2014,6 +2040,55 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     vkCmdPushConstants(buffer, pipelines->ssgi.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ssgiPush), &ssgiPush);
     vkCmdDraw(buffer, 3, 1, 0, 0);
     vkCmdEndRendering(buffer);
+
+    /* ---- Screen-space reflections -------------------------------------------- */
+    {
+        /* Hits read last frame's anti-aliased colour; without one, this frame's direct
+         * light is bound instead, unused. */
+        RenderTarget *hitSource = direct;
+        if (history.valid && TAA_ENABLED)
+            PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get_at(device, targets->taa, history.previousIndex, (void **)&hitSource));
+        PhDescriptorSet *pSsrSet;
+        PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ssrSets, (void **)&pSsrSet));
+        VkDescriptorImageInfo ssrInfos[4] = {
+            { targets->pointSampler, depthImage->defaultView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL },
+            { targets->pointSampler, reflection->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            { targets->linearSampler, hitSource->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            pMVP->hasSky
+                ? (VkDescriptorImageInfo){ pMVP->skySampler, pMVP->reflectionImage.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
+                : (VkDescriptorImageInfo){ pMVP->fallbackSampler, pMVP->whiteImage.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        };
+        PhDescriptorWrite ssrWrites[4];
+        for (uint32_t i = 0; i < 4; i++)
+            ssrWrites[i] = (PhDescriptorWrite){ .set = *pSsrSet, .binding = i, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                                .count = 1, .pImageInfo = &ssrInfos[i] };
+        PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_write(device, ssrWrites, PH_NUM_ELEMS(ssrWrites)));
+
+        VkImageMemoryBarrier toAttachment = _image_barrier(ssr->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            0, 0, NULL, 0, NULL, 1, &toAttachment);
+
+        VkExtent2D ssrExtent = _scaled_extent(extent, ssr->divisor);
+        VkRenderingAttachmentInfo ssrAttachment = _color_attachment(&ssr->image, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+        VkRenderingInfo ssrInfo = ssaoInfo;
+        ssrInfo.renderArea.extent = ssrExtent;
+        ssrInfo.pColorAttachments = &ssrAttachment;
+        SsrPushData ssrPush = {
+            .frameAddress = pUbo->ubo.deviceAddress,
+            .maxDistance  = SSR_MAX_DISTANCE,
+            .thickness    = SSR_THICKNESS,
+            .maxRoughness = SSR_MAX_ROUGHNESS,
+            .historyValid = history.valid && TAA_ENABLED,
+        };
+        vkCmdBeginRendering(buffer, &ssrInfo);
+        _set_viewport(buffer, ssrExtent);
+        vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->ssr.pipeline);
+        vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->ssr.layout, 0, 1, pSsrSet, 0, NULL);
+        vkCmdPushConstants(buffer, pipelines->ssr.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ssrPush), &ssrPush);
+        vkCmdDraw(buffer, 3, 1, 0, 0);
+        vkCmdEndRendering(buffer);
+    }
 
     /* ---- Volumetric light ---------------------------------------------------- */
     RenderTarget *volumetric = NULL;
@@ -2073,11 +2148,11 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
 
     /* ---- Composite, then blended surfaces ------------------------------------- */
     VkImageMemoryBarrier compositeBarriers[] = {
+        _image_barrier(ssr->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         _image_barrier(gi->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         _image_barrier(ambient->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-        _image_barrier(reflection->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         _image_barrier(ao->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
@@ -2407,6 +2482,14 @@ int main(void) {
     volumetricApplyOptions.pShaders               = &volumetricApplyShader;
     volumetricApplyOptions.pColorBlendAttachments = &transmittanceBlend;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, volumetricApplyOptions, &pipelines.volumetricApply));
+
+    /* SSR: full-screen into the reduced-resolution HDR target. */
+    PhShaderModule ssrShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/ssr.spv", &ssrShader));
+    PhGraphicsPipelineOptions ssrOptions = ssaoOptions;
+    ssrOptions.pShaders                = &ssrShader;
+    ssrOptions.pColorAttachmentFormats = &hdrTargetFormat;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, ssrOptions, &pipelines.ssr));
 
     /* Exposure: one pixel. */
     PhShaderModule exposureShader = { 0 };

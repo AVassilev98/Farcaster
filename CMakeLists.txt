@@ -69,6 +69,7 @@ set(SHADER_SOURCES
     shaders/taa.slang
     shaders/volumetric.slang
     shaders/volumetric_apply.slang
+    shaders/ssr.slang
     shaders/exposure.slang
 )
 set(SHADER_INCLUDES

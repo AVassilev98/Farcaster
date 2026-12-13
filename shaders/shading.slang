@@ -156,7 +156,9 @@ struct SurfaceLight
 {
     float3 direct;  // sun, point lights and emission
     float3 ambient; // response to ambient and bounce light (roughly albedo); lit in composite
-    float3 reflection; // sky reflection; occluded in composite
+    float3 reflection; // sky reflection (the forward pass uses it; opaque surfaces get theirs from SSR)
+    float3 specularWeight; // share of incoming reflected light returned, including horizon fade
+    float roughness;
     float opacity;
 };
 
@@ -234,7 +236,9 @@ SurfaceLight shadeSurface(VertexOutput input, bool isFrontFace)
     float horizon = saturate(1.0 + 1.1 * dot(R, geometricNormal));
     float3 specularWeight = environmentBRDF(f0, roughness, NdotV);
     result.ambient = baseColor.rgb * (1.0 - metallic) * (1.0 - specularWeight);
-    result.reflection = sampleReflection(R, roughness) * specularWeight * (horizon * horizon * frame.ambientColor.w);
+    result.specularWeight = specularWeight * (horizon * horizon);
+    result.roughness = roughness;
+    result.reflection = sampleReflection(R, roughness) * result.specularWeight * frame.ambientColor.w;
     result.direct = color + pushData.emissive.rgb;
     return result;
 }
