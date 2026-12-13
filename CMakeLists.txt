@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
-project(Farcaster LANGUAGES C)
+# CXX is needed at the top level: KTX-Software (via Photon) uses C++
+# compile features, which CMake can only resolve for top-level languages.
+project(Farcaster LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -37,6 +39,9 @@ endif()
 find_package(Vulkan REQUIRED)
 
 add_subdirectory(external/Photon)
+
+# The `ktx` tool, for converting the Sponza textures below (KTX::ktx_tool).
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/KtxTool.cmake)
 
 file(GLOB_RECURSE SOURCES src/*.c)
 add_executable(${PROJECT_NAME} ${SOURCES})
@@ -111,5 +116,23 @@ add_custom_command(
     COMMENT "Downloading Intel Sponza colorful curtains add-on"
 )
 
-add_custom_target(${PROJECT_NAME}Assets DEPENDS ${SPONZA_STAMP} ${CURTAINS_STAMP})
+# Convert the PNG textures to GPU-ready KTX2 (BC7, with mips) once, after the
+# downloads. The PNGs stay, and the loader falls back to them for any texture
+# that has no .ktx2. To force a full re-conversion, delete this stamp and the
+# .ktx2 files (the script skips any BC7 .ktx2 that is newer than its PNG).
+set(KTX2_STAMP ${SPONZA_DIR}/.ktx2_bc7_converted)
+add_custom_command(
+    OUTPUT  ${KTX2_STAMP}
+    DEPENDS ${SPONZA_STAMP} ${CURTAINS_STAMP}
+            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/convert_textures.sh
+    COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/scripts/convert_textures.sh
+            $<TARGET_FILE:KTX::ktx_tool>
+            ${SPONZA_DIR}/main_sponza/textures
+            ${SPONZA_DIR}/pkg_a_curtains/textures
+    COMMAND ${CMAKE_COMMAND} -E touch ${KTX2_STAMP}
+    COMMENT "Converting Sponza textures to KTX2 (one-time, takes several minutes)"
+    USES_TERMINAL
+)
+
+add_custom_target(${PROJECT_NAME}Assets DEPENDS ${SPONZA_STAMP} ${CURTAINS_STAMP} ${KTX2_STAMP})
 add_dependencies(${PROJECT_NAME} ${PROJECT_NAME}Assets)

@@ -6,18 +6,34 @@ A Vulkan renderer built on the [Photon](https://github.com/AVassilev98/Photon) l
 
 - A GPU and driver with Vulkan support
 - CMake 3.24 or newer
+- [Ninja](https://ninja-build.org/)
 - A C/C++ compiler (GCC or Clang)
 - `git` and `curl`
+- [KTX-Software](https://github.com/KhronosGroup/KTX-Software/releases) 4.4 or newer, installed from its release package. Only its `ktx` tool is used, at build time, to convert the textures.
 
-On Ubuntu/Debian, install the Vulkan loader, headers and tools:
+On Ubuntu/Debian, install Ninja, the Vulkan loader, headers and tools, and KTX-Software:
 
 ```bash
-sudo apt install -y libvulkan1 libvulkan-dev vulkan-tools
+sudo apt install -y ninja-build libvulkan1 libvulkan-dev vulkan-tools
+curl -LO https://github.com/KhronosGroup/KTX-Software/releases/download/v4.4.2/KTX-Software-4.4.2-Linux-x86_64.deb
+sudo apt install ./KTX-Software-4.4.2-Linux-x86_64.deb
 ```
 
-Run `vulkaninfo --summary` to check that your GPU shows up.
+On ARM64, use `KTX-Software-4.4.2-Linux-arm64.deb` instead.
 
-The build downloads everything else automatically: GLFW, assimp, cglm, VMA, SPIRV-Reflect, the Slang shader compiler, and the Sponza assets.
+On macOS:
+
+```bash
+brew install ninja
+curl -LO https://github.com/KhronosGroup/KTX-Software/releases/download/v4.4.2/KTX-Software-4.4.2-Darwin-arm64.pkg
+sudo installer -pkg KTX-Software-4.4.2-Darwin-arm64.pkg -target /
+```
+
+On an Intel Mac, use `KTX-Software-4.4.2-Darwin-x86_64.pkg` instead. If KTX-Software is installed somewhere other than `/usr` or `/usr/local`, configure with `-DKTX_ROOT=<its prefix>`.
+
+Run `vulkaninfo --summary` to check that your GPU shows up, and `ktx --version` to check that KTX-Software is installed (it should print v4.4 or newer).
+
+The build downloads everything else automatically: GLFW, assimp, cglm, VMA, SPIRV-Reflect, the Slang shader compiler, and the Sponza assets. The first build also converts the Sponza textures to GPU-ready KTX2 files (BC7, with mipmaps) once. That takes 10–15 minutes and about 3.5 GB of disk, next to the PNGs.
 
 ## Getting the source
 

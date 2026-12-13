@@ -412,6 +412,7 @@ int main(void) {
         .swapchain = true,
         .graphicsQueue = true,
         .samplerAnisotropy = true,
+        .textureCompressionBC = true,
         .minimumImageDimensions = {
             .height = 1080,
             .width = 1920,
