@@ -18,6 +18,9 @@
 #include <float.h>
 #include <cglm/frustum.h>
 #include <cglm/clipspace/persp_rh_zo.h>
+#ifdef __APPLE__
+#include "platform.h"
+#endif
 #include <cglm/box.h>
 #include <math.h>
 
@@ -243,7 +246,34 @@ typedef struct ShadowPushData {
  * XDR displays manage about 4-16x depending on the brightness setting. Without an
  * HDR-capable display the swapchain falls back to SDR. */
 #define HDR_OUTPUT      1
-#define HDR_PEAK        4.0f
+#define HDR_PEAK        4.0f    /* before the display reports its headroom, and where it can't */
+#define HDR_PEAK_LIMIT  16.0f   /* no display needs more */
+
+/* The display's current HDR headroom, read once a second; logged when it changes. */
+static float _display_peak(void)
+{
+#ifdef __APPLE__
+    static double s_lastQuery = -1.0;
+    static float  s_peak      = 1.0f;
+    double now = glfwGetTime();
+    if (s_lastQuery < 0.0 || now - s_lastQuery >= 1.0)
+    {
+        /* Until our own HDR output engages it the current headroom reads 1, and output
+         * tonemapped to 1 never would: start at a modest peak the display can show. */
+        float peak = platform_display_headroom();
+        if (peak <= 1.0f)
+            peak = glm_min(platform_display_potential_headroom(), HDR_PEAK);
+        peak = glm_clamp(peak, 1.0f, HDR_PEAK_LIMIT);
+        if (fabsf(peak - s_peak) > 0.1f * s_peak)
+            PH_LOG_INFO("Display headroom: %.2fx SDR white", peak);
+        s_peak      = peak;
+        s_lastQuery = now;
+    }
+    return s_peak;
+#else
+    return HDR_PEAK;
+#endif
+}
 
 /* Level of detail: each chunk draws its coarsest LOD whose geometric error
  * projects to at most this many pixels on screen. */
@@ -2823,6 +2853,8 @@ int main(void) {
         PhImage *pDepthImage;
         PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(chosenDevice, depthImageHandle, (void **)&pDepthImage));
         PH_CHECK(PH_LOG_ERROR, ph_device_camera_view_get(chosenDevice, mvp.mvp.view));
+        if (hdr)
+            mvp.mvp.displayParams[0] = _display_peak();
         PH_CHECK(PH_LOG_ERROR, updateMVP(chosenDevice, &mvp, frameIdx));
         memset(&g_drawStats, 0, sizeof(g_drawStats));
         PH_CHECK(PH_LOG_ERROR, renderTriangle(chosenDevice, &pipelines, &frameTargets, meshes, SCENE_MESH_COUNT, &presentImage, pDepthImage, &presentImage.readySemaphore, &renderSemaphore, &mvp));

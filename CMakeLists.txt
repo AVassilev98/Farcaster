@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.24)
 # CXX is needed at the top level: KTX-Software (via Photon) uses C++
 # compile features, which CMake can only resolve for top-level languages.
 project(Farcaster LANGUAGES C CXX)
+if(APPLE)
+    enable_language(OBJC)
+endif()
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -44,6 +47,10 @@ add_subdirectory(external/Photon)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/KtxTool.cmake)
 
 file(GLOB_RECURSE SOURCES src/*.c)
+if(APPLE)
+    # Display queries (HDR headroom) through AppKit.
+    list(APPEND SOURCES src/platform_macos.m)
+endif()
 add_executable(${PROJECT_NAME} ${SOURCES})
 
 target_include_directories(${PROJECT_NAME} PRIVATE
@@ -53,6 +60,9 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 target_link_libraries(${PROJECT_NAME} PRIVATE
     photon
 )
+if(APPLE)
+    target_link_libraries(${PROJECT_NAME} PRIVATE "-framework AppKit")
+endif()
 
 
 set(SHADER_SOURCES
