@@ -71,7 +71,25 @@ typedef struct ScenePipelines {
     PhPipeline bloomUp;         /* adds a level onto the one above it */
     PhPipeline tonemap;         /* colour + bloom, mapped to the swapchain */
     PhPipeline taa;             /* colour + history -> anti-aliased colour */
+    PhPipeline volumetric;      /* depth + shadow map -> scattered sunlight, transmittance */
+    PhPipeline volumetricApply; /* blends the scattering onto colour */
 } ScenePipelines;
+
+/* Volumetric light: sunlight scattered by the air, shadowed by the shadow map. */
+#define VOLUMETRIC_ENABLED      1
+#define VOLUMETRIC_DENSITY      0.01f   /* scattering per metre: higher is hazier */
+#define VOLUMETRIC_ANISOTROPY   0.6f    /* 0 scatters evenly; towards 1, shafts glow looking towards the sun */
+#define VOLUMETRIC_MAX_DISTANCE 80.0f   /* metres marched where a ray hits the sky */
+#define VOLUMETRIC_STEPS        32
+#define VOLUMETRIC_DIVISOR      2       /* 1 full resolution, 2 half */
+
+typedef struct VolumetricPushData {
+    uint64_t frameAddress;
+    float density;
+    float anisotropy;
+    float maxDistance;
+    uint32_t stepCount;
+} VolumetricPushData;
 
 /* Temporal anti-aliasing: the projection shifts by a sub-pixel offset each frame (a
  * repeating Halton sequence) and the frames are blended over time. */
@@ -127,6 +145,10 @@ typedef struct FrameTargets {
     PhPerFrameResourceHandle bloomSets;     /* BloomSets */
     PhPerFrameResourceHandle taa;           /* HDR: anti-aliased colour; the other frame's is the history */
     PhPerFrameResourceHandle taaSets;
+    PhPerFrameResourceHandle volumetric;    /* HDR, reduced resolution: scattered light, transmittance */
+    PhPerFrameResourceHandle volumetricSets;
+    PhPerFrameResourceHandle volumetricApplySets;
+    PhDescriptorSet          currentVolumetricApplySet;  /* this frame's, while recording */
     PhSampler                pointSampler;
     PhSampler                linearSampler;  /* for upsampling lower-resolution targets */
 } FrameTargets;
@@ -394,6 +416,14 @@ static PhStatus initFrameTargets(PhDeviceHandle hDevice, ScenePipelines *pipelin
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(PhDescriptorSet),
         _frame_set_create, _frame_set_destroy, NULL, &pOut->taaSets));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->taaSets, &pipelines->taa));
+
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, VOLUMETRIC_DIVISOR, &pOut->volumetric));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(PhDescriptorSet),
+        _frame_set_create, _frame_set_destroy, NULL, &pOut->volumetricSets));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->volumetricSets, &pipelines->volumetric));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(PhDescriptorSet),
+        _frame_set_create, _frame_set_destroy, NULL, &pOut->volumetricApplySets));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->volumetricApplySets, &pipelines->volumetricApply));
 
     PhSamplerCreateInfo samplerInfo = {
         .magFilter    = VK_FILTER_NEAREST,
@@ -1849,6 +1879,61 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     vkCmdDraw(buffer, 3, 1, 0, 0);
     vkCmdEndRendering(buffer);
 
+    /* ---- Volumetric light ---------------------------------------------------- */
+    RenderTarget *volumetric = NULL;
+    if (VOLUMETRIC_ENABLED)
+    {
+        PhDescriptorSet *pMarchSet, *pApplySet;
+        PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->volumetric, (void **)&volumetric));
+        PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->volumetricSets, (void **)&pMarchSet));
+        PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->volumetricApplySets, (void **)&pApplySet));
+        VkDescriptorImageInfo volumetricInfos[3] = {
+            { targets->pointSampler, depthImage->defaultView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL },
+            { pMVP->shadowSampler, pMVP->shadowImage.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            { targets->linearSampler, volumetric->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        };
+        PhDescriptorWrite volumetricWrites[3] = {
+            { .set = *pMarchSet, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &volumetricInfos[0] },
+            { .set = *pMarchSet, .binding = 1, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &volumetricInfos[1] },
+            { .set = *pApplySet, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &volumetricInfos[2] },
+        };
+        PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_write(device, volumetricWrites, PH_NUM_ELEMS(volumetricWrites)));
+
+        VkImageMemoryBarrier toAttachment = _image_barrier(volumetric->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            0, 0, NULL, 0, NULL, 1, &toAttachment);
+
+        VkExtent2D volumetricExtent = _scaled_extent(extent, volumetric->divisor);
+        VkRenderingAttachmentInfo volumetricAttachment = _color_attachment(&volumetric->image, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+        VkRenderingInfo volumetricInfo = ssaoInfo;
+        volumetricInfo.renderArea.extent = volumetricExtent;
+        volumetricInfo.pColorAttachments = &volumetricAttachment;
+        VolumetricPushData volumetricPush = {
+            .frameAddress = pUbo->ubo.deviceAddress,
+            .density      = VOLUMETRIC_DENSITY,
+            .anisotropy   = VOLUMETRIC_ANISOTROPY,
+            .maxDistance  = VOLUMETRIC_MAX_DISTANCE,
+            .stepCount    = VOLUMETRIC_STEPS,
+        };
+        vkCmdBeginRendering(buffer, &volumetricInfo);
+        _set_viewport(buffer, volumetricExtent);
+        vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->volumetric.pipeline);
+        vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->volumetric.layout, 0, 1, pMarchSet, 0, NULL);
+        vkCmdPushConstants(buffer, pipelines->volumetric.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(volumetricPush), &volumetricPush);
+        vkCmdDraw(buffer, 3, 1, 0, 0);
+        vkCmdEndRendering(buffer);
+
+        VkImageMemoryBarrier toRead = _image_barrier(volumetric->image.image, VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            0, 0, NULL, 0, NULL, 1, &toRead);
+
+        /* The apply pass runs inside the final rendering pass; keep its set for then. */
+        targets->currentVolumetricApplySet = *pApplySet;
+    }
+
     /* ---- Composite, then blended surfaces ------------------------------------- */
     VkImageMemoryBarrier compositeBarriers[] = {
         _image_barrier(gi->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
@@ -1903,6 +1988,16 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
         PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, &pipelines->blend, &bound, mesh, blendDraws[i].subMesh,
                                                blendDraws[i].lod, &pushData));
     free(blendDraws);
+
+    /* Scattering over everything: scene * transmittance + scattered light. Blended
+     * surfaces aren't in the depth buffer, so they get the fog of what's behind them. */
+    if (volumetric)
+    {
+        vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->volumetricApply.pipeline);
+        vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->volumetricApply.layout, 0, 1,
+                                &targets->currentVolumetricApplySet, 0, NULL);
+        vkCmdDraw(buffer, 3, 1, 0, 0);
+    }
     vkCmdEndRendering(buffer);
 
     RenderTarget *resolved = color;
@@ -2141,6 +2236,30 @@ int main(void) {
     bloomOptions.pShaders               = &bloomUpShader;
     bloomOptions.pColorBlendAttachments = &additiveBlend;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, bloomOptions, &pipelines.bloomUp));
+
+    /* Volumetric light: full-screen into the reduced-resolution target, then blended onto
+     * colour in the composite pass (which declares the read-only depth attachment). */
+    PhShaderModule volumetricShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/volumetric.spv", &volumetricShader));
+    PhGraphicsPipelineOptions volumetricOptions = ssaoOptions;
+    volumetricOptions.pShaders                = &volumetricShader;
+    volumetricOptions.pColorAttachmentFormats = &hdrTargetFormat;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, volumetricOptions, &pipelines.volumetric));
+
+    PhShaderModule volumetricApplyShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/volumetric_apply.spv", &volumetricApplyShader));
+    PhColorBlendAttachmentOptions transmittanceBlend = blendAttachment;
+    transmittanceBlend.blendEnable         = VK_TRUE;
+    transmittanceBlend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    transmittanceBlend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    transmittanceBlend.colorBlendOp        = VK_BLEND_OP_ADD;
+    transmittanceBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    transmittanceBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    transmittanceBlend.alphaBlendOp        = VK_BLEND_OP_ADD;
+    PhGraphicsPipelineOptions volumetricApplyOptions = compositeOptions;
+    volumetricApplyOptions.pShaders               = &volumetricApplyShader;
+    volumetricApplyOptions.pColorBlendAttachments = &transmittanceBlend;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, volumetricApplyOptions, &pipelines.volumetricApply));
 
     /* TAA: full-screen into the HDR TAA target. */
     PhShaderModule taaShader = { 0 };

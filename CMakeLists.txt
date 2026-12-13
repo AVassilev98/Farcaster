@@ -67,6 +67,8 @@ set(SHADER_SOURCES
     shaders/bloom_up.slang
     shaders/tonemap.slang
     shaders/taa.slang
+    shaders/volumetric.slang
+    shaders/volumetric_apply.slang
 )
 set(SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/common.slang
