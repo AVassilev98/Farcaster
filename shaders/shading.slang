@@ -7,6 +7,10 @@ struct PointLight
     float radius;   // light falls to zero here
     float3 color;   // radiant intensity, includes brightness
     float _pad;
+    // Cube shadow map in the lantern shadow atlas: x: atlas row (negative: none),
+    // y: 1 / atlas rows, z: 1 / face resolution
+    float4 shadow;
+    float4x4 faceViewProj[6]; // +X, -X, +Y, -Y, +Z, -Z
 };
 
 struct PushData
@@ -43,6 +47,8 @@ Sampler2D metallicRoughnessTexture;
 Sampler2DShadow shadowMap;
 [[vk::binding(4, 0)]]
 Sampler2D reflectionMap; // the sky prefiltered for GGX: level i is roughness i / (levels - 1)
+[[vk::binding(5, 0)]]
+Sampler2DShadow lanternShadowAtlas; // a row of six cube faces per lantern
 
 struct VertexOutput
 {
@@ -133,6 +139,27 @@ float3 environmentBRDF(float3 f0, float roughness, float NdotV)
     return f0 * ab.x + ab.y;
 }
 
+// Fraction of a lantern's light reaching a point, from the cube face the point lies in.
+float lanternVisibility(uint index, float3 worldPosition, float3 geometricNormal, float3 L, float distance)
+{
+    float4 shadow = pushData.pLights[index].shadow;
+    if (shadow.x < 0.0)
+        return 1.0;
+    // Off the surface by about 1.5 texels, which grow with distance (a face spans 90 degrees).
+    float NdotL = saturate(dot(geometricNormal, L));
+    float texelSize = 2.0 * distance * shadow.z;
+    float3 p = worldPosition + geometricNormal * texelSize * (1.5 + 2.0 * (1.0 - NdotL));
+    float3 d = p - pushData.pLights[index].position;
+    float3 a = abs(d);
+    uint face = a.x >= a.y && a.x >= a.z ? (d.x > 0.0 ? 0 : 1) : (a.y >= a.z ? (d.y > 0.0 ? 2 : 3) : (d.z > 0.0 ? 4 : 5));
+    float4 ls = mul(pushData.pLights[index].faceViewProj[face], float4(p, 1.0));
+    float3 ndc = ls.xyz / ls.w;
+    // Keep the bilinear compare inside this face's tile.
+    float2 uv = clamp(ndc.xy * 0.5 + 0.5, shadow.z, 1.0 - shadow.z);
+    float2 atlasUv = (float2(float(face), shadow.x) + uv) * float2(1.0 / 6.0, shadow.y);
+    return lanternShadowAtlas.SampleCmpLevelZero(atlasUv, ndc.z);
+}
+
 // Fraction of sunlight reaching a point: 3x3 PCF over hardware-filtered depth compares
 float sunVisibility(Frame frame, float3 worldPosition, float3 geometricNormal, float NdotL)
 {
@@ -220,14 +247,17 @@ SurfaceLight shadeSurface(VertexOutput input, bool isFrontFace)
     // Point lights: inverse-square falloff, windowed to reach zero at the light's radius
     for (uint i = 0; i < pushData.lightCount; i++)
     {
-        PointLight light = pushData.pLights[i];
-        float3 toLight = light.position - input.worldPosition;
+        float3 toLight = pushData.pLights[i].position - input.worldPosition;
+        float radius = pushData.pLights[i].radius;
         float distSq = dot(toLight, toLight);
-        float window = saturate(1.0 - pow(distSq / (light.radius * light.radius), 2.0));
+        float window = saturate(1.0 - pow(distSq / (radius * radius), 2.0));
         if (window <= 0.0)
             continue;
         float3 Lp = toLight * rsqrt(distSq);
-        float3 radiance = light.color * (window * window / max(distSq, 0.01));
+        if (dot(N, Lp) <= 0.0)
+            continue;
+        float visibility = lanternVisibility(i, input.worldPosition, geometricNormal, Lp, sqrt(distSq));
+        float3 radiance = pushData.pLights[i].color * (window * window / max(distSq, 0.01) * visibility);
         color += shadeLight(N, V, Lp, baseColor.rgb, metallic, alpha, f0) * radiance;
     }
 

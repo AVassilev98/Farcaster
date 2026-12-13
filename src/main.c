@@ -17,6 +17,7 @@
 #include "stdio.h"
 #include <float.h>
 #include <cglm/frustum.h>
+#include <cglm/clipspace/persp_rh_zo.h>
 #include <cglm/box.h>
 #include <math.h>
 
@@ -57,7 +58,14 @@ typedef struct GpuPointLight {
     float radius;
     float color[3];
     float _pad;
+    vec4  shadow;           /* x: atlas row (negative: none), y: 1 / atlas rows, z: 1 / face size */
+    mat4  faceViewProj[6];  /* +X, -X, +Y, -Y, +Z, -Z */
 } GpuPointLight;
+
+/* Lantern shadows: a cube shadow map per lantern, rendered once at startup into one
+ * atlas (a row of six faces per lantern). */
+#define LANTERN_SHADOW_SIZE 256     /* per cube face */
+#define LANTERN_SHADOW_NEAR 0.1f    /* metres; also keeps the lantern's own bulb out */
 
 /* Variants of the scene pipeline; they share one shader and pipeline layout. */
 typedef struct ScenePipelines {
@@ -525,7 +533,8 @@ typedef struct MVP {
 enum { MATERIAL_TEXTURE_BASE_COLOR, MATERIAL_TEXTURE_NORMAL, MATERIAL_TEXTURE_METALLIC_ROUGHNESS, MATERIAL_TEXTURE_COUNT };
 #define SHADOW_MAP_BINDING MATERIAL_TEXTURE_COUNT
 #define REFLECTION_MAP_BINDING (MATERIAL_TEXTURE_COUNT + 1)
-#define DESCRIPTOR_IMAGE_COUNT (MATERIAL_TEXTURE_COUNT + 2)
+#define LANTERN_SHADOW_BINDING (MATERIAL_TEXTURE_COUNT + 2)
+#define DESCRIPTOR_IMAGE_COUNT (MATERIAL_TEXTURE_COUNT + 3)
 
 typedef struct MVPDescriptorCreateParams {
     PhPipeline *pipeline;
@@ -549,6 +558,8 @@ typedef struct MVPData {
     PhSampler skySampler;
     PhDescriptorSet skySet;
     PhImage reflectionImage;    /* prefiltered sky; only with hasSky */
+    GpuPointLight *lanterns;    /* CPU copy, with the shadow matrices */
+    PhImage lanternShadowImage; /* only with lightCount > 0 */
     mat4 previousViewProj;  /* unjittered */
     uint32_t frameNumber;
 } MVPData;
@@ -680,6 +691,9 @@ static PhStatus initMVP(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *me
                 /* Without a sky, white scaled by ambientColor.w: uniform ambient reflections. */
                 .textureImages[REFLECTION_MAP_BINDING]   = pOut->hasSky ? &pOut->reflectionImage : &pOut->whiteImage,
                 .textureSamplers[REFLECTION_MAP_BINDING] = pOut->hasSky ? &pOut->skySampler : &pOut->fallbackSampler,
+            /* Without lanterns the sun's map stands in; the shader never reads it then. */
+            .textureImages[LANTERN_SHADOW_BINDING]   = pOut->lightCount ? &pOut->lanternShadowImage : &pOut->shadowImage,
+            .textureSamplers[LANTERN_SHADOW_BINDING] = &pOut->shadowSampler,
             };
             for (uint32_t t = 0; t < MATERIAL_TEXTURE_COUNT; t++)
             {
@@ -731,6 +745,27 @@ static PhStatus createLanternLights(PhDeviceHandle hDevice, PhMesh *mesh, MVPDat
         }
         dst->radius = LANTERN_RADIUS;
     }
+
+    /* Cube face matrices: 90-degree views along each axis, depth 0..1 out to the radius.
+     * The shader picks the face by the dominant axis, so any up vector works. */
+    static const float faceDirs[6][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
+    static const float faceUps[6][3]  = { { 0, -1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 0, -1, 0 }, { 0, -1, 0 } };
+    for (uint32_t i = 0; i < count; i++)
+    {
+        GpuPointLight *light = &lights[i];
+        glm_vec4_copy((vec4){ (float)i, 1.0f / (float)count, 1.0f / (float)LANTERN_SHADOW_SIZE, 0.0f }, light->shadow);
+        mat4 proj;
+        glm_perspective_rh_zo(glm_rad(90.0f), 1.0f, LANTERN_SHADOW_NEAR, light->radius, proj);
+        for (int f = 0; f < 6; f++)
+        {
+            vec3 eye = { light->position[0], light->position[1], light->position[2] };
+            vec3 target;
+            glm_vec3_add(eye, (float *)faceDirs[f], target);
+            mat4 view;
+            glm_lookat(eye, target, (float *)faceUps[f], view);
+            glm_mat4_mul(proj, view, light->faceViewProj[f]);
+        }
+    }
     PH_LOG_INFO("Lantern lights: %u of the scene's %zu lights", count, (size_t)mesh->lights.len);
 
     pOut->lightCount = count;
@@ -743,7 +778,7 @@ static PhStatus createLanternLights(PhDeviceHandle hDevice, PhMesh *mesh, MVPDat
                 VK_SHARING_MODE_EXCLUSIVE, &pOut->lightBuffer, 0));
         PH_CHECK(PH_LOG_ERROR, ph_device_buffer_upload(hDevice, lights, size, pOut->lightBuffer));
     }
-    free(lights);
+    pOut->lanterns = lights;    /* kept for rendering the shadow atlas */
     return PH_SUCCESS;
 }
 
@@ -1233,6 +1268,143 @@ static PhStatus loadSky(PhDeviceHandle hDevice, PhPipeline *skyPipeline, MVPData
 }
 
 /* Scene-specific glow for the lantern bulbs and glass, which have no emissive data. */
+static void _material_emissive(const PhMaterial *mat, vec4 out);
+static VkImageMemoryBarrier _image_barrier(VkImage image, VkImageAspectFlags aspect,
+                                           VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+                                           VkImageLayout oldLayout, VkImageLayout newLayout);
+
+/* Distance from p to the nearest point of a box. */
+static float _aabb_distance(const vec3 boxMin, const vec3 boxMax, const float p[3])
+{
+    float d2 = 0.0f;
+    for (int c = 0; c < 3; c++)
+    {
+        float v = glm_clamp(p[c], boxMin[c], boxMax[c]) - p[c];
+        d2 += v * v;
+    }
+    return sqrtf(d2);
+}
+
+/* Renders every lantern's cube shadow map into one atlas, once. Each face draws only
+ * the chunks in the lantern's reach and the face's view. Blended and glowing surfaces
+ * (the glass and the bulb around the light) cast no shadow. */
+static PhStatus renderLanternShadows(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *meshes, uint32_t meshCount, MVPData *pOut)
+{
+    if (pOut->lightCount == 0)
+        return PH_SUCCESS;
+    double   start  = glfwGetTime();
+    uint32_t width  = 6 * LANTERN_SHADOW_SIZE;
+    uint32_t height = pOut->lightCount * LANTERN_SHADOW_SIZE;
+    PhImageCreateInfo imageInfo = {
+        .width  = width,
+        .height = height,
+        .format = SHADOW_FORMAT,
+        .usage  = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+    };
+    PH_CHECK(PH_LOG_ERROR, ph_device_image_create(hDevice, &imageInfo, &pOut->lanternShadowImage));
+
+    PhCommandBuffer cmd = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_device_command_buffer_create(hDevice, PH_QUEUE_TYPE_GRAPHICS_BIT, 1, &cmd));
+    VkCommandBufferBeginInfo beginInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    PH_VK_CHECK(PH_LOG_ERROR, vkBeginCommandBuffer(cmd, &beginInfo));
+
+    VkImageMemoryBarrier toAttachment = _image_barrier(pOut->lanternShadowImage.image, VK_IMAGE_ASPECT_DEPTH_BIT, 0,
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+        0, 0, NULL, 0, NULL, 1, &toAttachment);
+
+    VkRenderingAttachmentInfo depthAttachment = {
+        .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView   = pOut->lanternShadowImage.defaultView,
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue  = { .depthStencil = { .depth = 1.0f } },
+    };
+    VkRenderingInfo renderingInfo = {
+        .sType            = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea       = { .extent = { width, height } },
+        .layerCount       = 1,
+        .pDepthAttachment = &depthAttachment,
+    };
+    vkCmdBeginRendering(cmd, &renderingInfo);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
+
+    uint64_t triangles = 0;
+    for (uint32_t i = 0; i < pOut->lightCount; i++)
+    {
+        const GpuPointLight *light = &pOut->lanterns[i];
+        for (uint32_t f = 0; f < 6; f++)
+        {
+            VkViewport viewport = {
+                .x = (float)(f * LANTERN_SHADOW_SIZE), .y = (float)(i * LANTERN_SHADOW_SIZE),
+                .width = (float)LANTERN_SHADOW_SIZE, .height = (float)LANTERN_SHADOW_SIZE, .maxDepth = 1.0f,
+            };
+            VkRect2D scissor = {
+                .offset = { (int32_t)(f * LANTERN_SHADOW_SIZE), (int32_t)(i * LANTERN_SHADOW_SIZE) },
+                .extent = { LANTERN_SHADOW_SIZE, LANTERN_SHADOW_SIZE },
+            };
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vec4 planes[6];
+            glm_frustum_planes((vec4 *)light->faceViewProj[f], planes);
+
+            for (uint32_t m = 0; m < meshCount; m++)
+            {
+                PhMesh        *mesh = &meshes[m];
+                ShadowPushData push = { .deviceVertexBufferAddress = mesh->gpuVertexBuffer.deviceAddress };
+                glm_mat4_copy((vec4 *)light->faceViewProj[f], push.lightViewProj);
+                vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+                vkCmdBindIndexBuffer(cmd, mesh->gpuIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+                for (uint32_t s = 0; s < mesh->subMeshes.len; s++)
+                {
+                    PhSubMesh  *sub = &mesh->subMeshes.data[s];
+                    PhMaterial *mat = &mesh->materials.data[sub->materialHandle];
+                    vec4 glow;
+                    _material_emissive(mat, glow);
+                    if (mat->alphaMode == PH_ALPHA_MODE_BLEND || glow[0] + glow[1] + glow[2] > 0.0f)
+                        continue;
+                    if (_aabb_distance(sub->boundsMin, sub->boundsMax, light->position) > light->radius)
+                        continue;
+                    vec3 box[2];
+                    glm_vec3_copy(sub->boundsMin, box[0]);
+                    glm_vec3_copy(sub->boundsMax, box[1]);
+                    if (!glm_aabb_frustum(box, planes))
+                        continue;
+                    vkCmdDrawIndexed(cmd, sub->numIndices, 1, sub->indicesHandle, 0, 0);
+                    triangles += sub->numIndices / 3;
+                }
+            }
+        }
+    }
+    vkCmdEndRendering(cmd);
+
+    VkImageMemoryBarrier toSampled = _image_barrier(pOut->lanternShadowImage.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0, 0, NULL, 0, NULL, 1, &toSampled);
+    PH_VK_CHECK(PH_LOG_ERROR, vkEndCommandBuffer(cmd));
+
+    VkSubmitInfo submitInfo = {
+        .sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers    = &cmd,
+    };
+    PH_CHECK(PH_LOG_ERROR, ph_device_queue_submit(hDevice, PH_QUEUE_TYPE_GRAPHICS_BIT, &submitInfo));
+    PH_CHECK(PH_LOG_ERROR, ph_device_wait_idle(hDevice));
+    PH_CHECK(PH_LOG_ERROR, ph_device_command_buffer_destroy(hDevice, PH_QUEUE_TYPE_GRAPHICS_BIT, 1, &cmd));
+    PH_LOG_INFO("Lantern shadows: %u cube maps of %u px faces in a %ux%u atlas, %.1fM triangles, %.0f ms",
+                pOut->lightCount, LANTERN_SHADOW_SIZE, width, height, (double)triangles / 1e6, (glfwGetTime() - start) * 1000.0);
+    return PH_SUCCESS;
+}
+
 static void _material_emissive(const PhMaterial *mat, vec4 out)
 {
     const float color[3] = LANTERN_COLOR;
@@ -2632,6 +2804,7 @@ int main(void) {
     PH_CHECK(PH_LOG_ERROR, loadSky(chosenDevice, &pipelines.sky, &mvp));
     /* Also waits for the light buffer and sky uploads. */
     PH_CHECK(PH_LOG_ERROR, renderShadowMap(chosenDevice, &shadowPipeline, meshes, SCENE_MESH_COUNT, &mvp));
+    PH_CHECK(PH_LOG_ERROR, renderLanternShadows(chosenDevice, &shadowPipeline, meshes, SCENE_MESH_COUNT, &mvp));
 
     PH_CHECK(PH_LOG_ERROR, initMVP(chosenDevice, &pipelines.opaque, meshes, SCENE_MESH_COUNT, &mvp));
     mvp.mvp.displayParams[0] = displayPeak;
