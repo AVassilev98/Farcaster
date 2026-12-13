@@ -16,6 +16,8 @@
 
 #include "stdio.h"
 #include <float.h>
+#include <cglm/frustum.h>
+#include <cglm/box.h>
 #include <math.h>
 
 #define DEPTH_FORMAT VK_FORMAT_D32_SFLOAT
@@ -108,6 +110,10 @@ typedef struct ShadowPushData {
 #define SSGI_MAX_RADIANCE 1.0f  /* firefly clamp on what a single ray brings back */
 #define SSGI_DIVISOR    2       /* bounce light resolution: 1 full, 2 half */
 #define GI_STRENGTH     1.0f    /* 0 disables bounce light */
+
+/* Level of detail: each chunk draws its coarsest LOD whose geometric error
+ * projects to at most this many pixels on screen. */
+#define LOD_PIXEL_ERROR 1.0f
 
 typedef struct SsgiPushData {
     uint64_t frameAddress;
@@ -870,8 +876,57 @@ static PhStatus updateMVP(PhDeviceHandle hDevice, MVPData *pData, uint32_t frame
     return PH_SUCCESS;
 }
 
+/* Per-frame draw counts, reported with the FPS. */
+typedef struct DrawStats {
+    uint32_t chunksDrawn;
+    uint32_t chunksCulled;
+    uint64_t triangles;
+    uint32_t lodHistogram[PH_MESH_MAX_LODS];
+} DrawStats;
+
+static DrawStats g_drawStats;
+
+typedef struct ViewCull {
+    vec4  planes[6];
+    vec3  cameraPosition;
+    float pixelsPerUnit;    /* screen pixels covered by one world unit at distance 1 */
+} ViewCull;
+
+static void _view_cull_init(const MVPData *pMVP, VkExtent2D extent, ViewCull *out)
+{
+    mat4 viewProj;
+    glm_mat4_mul((vec4 *)pMVP->mvp.projection, (vec4 *)pMVP->mvp.view, viewProj);
+    glm_frustum_planes(viewProj, out->planes);
+    glm_vec3_copy((float *)pMVP->mvp.cameraPosition, out->cameraPosition);
+    out->pixelsPerUnit = fabsf(pMVP->mvp.projection[1][1]) * 0.5f * (float)extent.height;
+}
+
+/* Returns the LOD to draw, or -1 if the chunk is outside the view. */
+static int _submesh_lod(const ViewCull *view, const PhSubMesh *sub)
+{
+    vec3 box[2];
+    glm_vec3_copy((float *)sub->boundsMin, box[0]);
+    glm_vec3_copy((float *)sub->boundsMax, box[1]);
+    if (!glm_aabb_frustum(box, (vec4 *)view->planes))
+        return -1;
+
+    /* Distance to the nearest point of the box: conservative for every triangle in it. */
+    vec3 nearest;
+    for (int c = 0; c < 3; c++)
+        nearest[c] = glm_clamp(view->cameraPosition[c], box[0][c], box[1][c]);
+    float distance = glm_vec3_distance(nearest, (float *)view->cameraPosition);
+    if (distance <= 0.0f)
+        return 0;
+
+    int lod = 0;
+    for (uint32_t l = 1; l < sub->lodCount; l++)
+        if (sub->lods[l].error * view->pixelsPerUnit / distance <= LOD_PIXEL_ERROR)
+            lod = (int)l;
+    return lod;
+}
+
 static PhStatus _draw_submesh(PhDeviceHandle device, VkCommandBuffer buffer, PhPipeline *pipeline, PhPipeline **ppBound,
-                              PhMesh *mesh, uint32_t subMeshIndex, PushData *pPushData)
+                              PhMesh *mesh, uint32_t subMeshIndex, uint32_t lod, PushData *pPushData)
 {
     PhSubMesh  *sub = &mesh->subMeshes.data[subMeshIndex];
     PhMaterial *mat = &mesh->materials.data[sub->materialHandle];
@@ -893,12 +948,16 @@ static PhStatus _draw_submesh(PhDeviceHandle device, VkCommandBuffer buffer, PhP
     pPushData->alphaMode       = (uint32_t)mat->alphaMode;
     _material_emissive(mat, pPushData->emissive);
     vkCmdPushConstants(buffer, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushData), pPushData);
-    vkCmdDrawIndexed(buffer, sub->numIndices, 1, sub->indicesHandle, 0, 0);
+    vkCmdDrawIndexed(buffer, sub->lods[lod].indexCount, 1, sub->lods[lod].indexOffset, 0, 0);
+    g_drawStats.chunksDrawn++;
+    g_drawStats.triangles += sub->lods[lod].indexCount / 3;
+    g_drawStats.lodHistogram[lod]++;
     return PH_SUCCESS;
 }
 
 typedef struct BlendDraw {
     uint32_t subMesh;
+    uint32_t lod;
     float    distanceSq;
 } BlendDraw;
 
@@ -1066,22 +1125,32 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     uint32_t    blendCount = 0;
     PH_CHECK_OR_RETURN(PH_LOG_ERROR, blendDraws != NULL, PH_ERR_OUT_OF_MEMORY);
 
+    ViewCull view;
+    _view_cull_init(pMVP, extent, &view);
+
     for (uint32_t s = 0; s < mesh->subMeshes.len; s++)
     {
         PhSubMesh  *sub = &mesh->subMeshes.data[s];
         PhMaterial *mat = &mesh->materials.data[sub->materialHandle];
+        int         lod = _submesh_lod(&view, sub);
+        if (lod < 0)
+        {
+            g_drawStats.chunksCulled++;
+            continue;
+        }
         if (mat->alphaMode == PH_ALPHA_MODE_BLEND)
         {
             vec3 center;
             glm_vec3_center(sub->boundsMin, sub->boundsMax, center);
             blendDraws[blendCount++] = (BlendDraw){
                 .subMesh    = s,
+                .lod        = (uint32_t)lod,
                 .distanceSq = glm_vec3_distance2(center, pMVP->mvp.cameraPosition),
             };
             continue;
         }
         PhPipeline *pipeline = mat->doubleSided ? &pipelines->opaqueTwoSided : &pipelines->opaque;
-        PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, pipeline, &bound, mesh, s, &pushData));
+        PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, pipeline, &bound, mesh, s, (uint32_t)lod, &pushData));
     }
 
     /* Sky at the far plane: only passes the depth test where nothing was drawn. */
@@ -1208,7 +1277,8 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     bound = NULL;
     qsort(blendDraws, blendCount, sizeof(BlendDraw), _blend_draw_far_first);
     for (uint32_t i = 0; i < blendCount; i++)
-        PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, &pipelines->blend, &bound, mesh, blendDraws[i].subMesh, &pushData));
+        PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, &pipelines->blend, &bound, mesh, blendDraws[i].subMesh,
+                                               blendDraws[i].lod, &pushData));
     free(blendDraws);
 
     vkCmdEndRendering(buffer);
@@ -1462,6 +1532,7 @@ int main(void) {
         PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(chosenDevice, depthImageHandle, (void **)&pDepthImage));
         PH_CHECK(PH_LOG_ERROR, ph_device_camera_view_get(chosenDevice, mvp.mvp.view));
         PH_CHECK(PH_LOG_ERROR, updateMVP(chosenDevice, &mvp, frameIdx));
+        memset(&g_drawStats, 0, sizeof(g_drawStats));
         PH_CHECK(PH_LOG_ERROR, renderTriangle(chosenDevice, &pipelines, &frameTargets, &mesh, &presentImage, pDepthImage, &presentImage.readySemaphore, &renderSemaphore, &mvp));
         PH_CHECK(PH_LOG_ERROR, ph_device_present(chosenDevice, &renderSemaphore, 1UL));
         ph_window_poll_events(hWindow);
@@ -1469,7 +1540,10 @@ int main(void) {
         frameCount++;
         double now = glfwGetTime();
         if (now - lastTime >= 1.0) {
-            printf("FPS: %lu\n", frameCount);
+            const DrawStats *st = &g_drawStats;
+            printf("FPS: %lu | chunks %u drawn, %u culled | %.2fM tris | LOD %u/%u/%u/%u\n", frameCount,
+                   st->chunksDrawn, st->chunksCulled, (double)st->triangles / 1e6, st->lodHistogram[0],
+                   st->lodHistogram[1], st->lodHistogram[2], st->lodHistogram[3]);
             frameCount = 0;
             lastTime = now;
         }
