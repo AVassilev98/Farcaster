@@ -134,5 +134,18 @@ add_custom_command(
     USES_TERMINAL
 )
 
-add_custom_target(${PROJECT_NAME}Assets DEPENDS ${SPONZA_STAMP} ${CURTAINS_STAMP} ${KTX2_STAMP})
+# Bake the Sponza geometry once: the assimp import and processing (~0.7 s at
+# every launch otherwise) happen here, and the app loads the result
+# directly. Depending on the tool target re-bakes whenever Photon's mesh
+# code changes.
+set(SPONZA_GLTF ${SPONZA_DIR}/main_sponza/NewSponza_Main_glTF_003.gltf)
+set(SPONZA_MESH ${SPONZA_DIR}/main_sponza/NewSponza_Main_glTF_003.phmesh)
+add_custom_command(
+    OUTPUT  ${SPONZA_MESH}
+    DEPENDS ${SPONZA_STAMP} photon_bake_mesh
+    COMMAND $<TARGET_FILE:photon_bake_mesh> ${SPONZA_GLTF} ${SPONZA_MESH}
+    COMMENT "Baking Sponza geometry"
+)
+
+add_custom_target(${PROJECT_NAME}Assets DEPENDS ${SPONZA_STAMP} ${CURTAINS_STAMP} ${KTX2_STAMP} ${SPONZA_MESH})
 add_dependencies(${PROJECT_NAME} ${PROJECT_NAME}Assets)
