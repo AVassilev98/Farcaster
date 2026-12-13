@@ -216,6 +216,14 @@ typedef struct CompositePushData {
 } CompositePushData;
 
 /* Equirectangular sky; the HDRI_SKY marker in the glTF stands for this environment. */
+/* The scene: the building first (it holds the lights and sets the shadow map's
+ * bounds), then add-ons in the same coordinate frame. */
+static const char *const k_sceneMeshes[] = {
+    ASSET_DIR "/sponza/main_sponza/NewSponza_Main_glTF_003.gltf",
+    ASSET_DIR "/sponza/pkg_a_curtains/NewSponza_Curtains_glTF.gltf",
+};
+#define SCENE_MESH_COUNT ((uint32_t)PH_NUM_ELEMS(k_sceneMeshes))
+
 #define SKY_PATH        ASSET_DIR "/sponza/main_sponza/textures/kloppenheim_05_4k.hdr"
 #define SKY_INTENSITY   1.0f
 #define SKY_YAW         0.0f    /* radians */
@@ -542,7 +550,7 @@ static void _mvp_descriptor_destroy(PhDeviceHandle hDevice, void *resource)
     ph_device_descriptor_sets_free(hDevice, pSet, 1);
 }
 
-static PhStatus initMVP(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *mesh, MVPData *pOut)
+static PhStatus initMVP(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *meshes, uint32_t meshCount, MVPData *pOut)
 {
     PhExtent2D screenDimensions;
     PH_CHECK(PH_LOG_ERROR, ph_device_extent_get(hDevice, &screenDimensions));
@@ -587,53 +595,57 @@ static PhStatus initMVP(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *me
     };
     PH_CHECK(PH_LOG_ERROR, ph_ubo_per_frame_create(hDevice, &createInfo, &pOut->perFrameMVPUBO));
 
-    for (uint32_t i = 0; i < mesh->materials.len; i++)
+    for (uint32_t m = 0; m < meshCount; m++)
     {
-        PhMaterial *mat = &mesh->materials.data[i];
-
-        const unsigned textureTypes[MATERIAL_TEXTURE_COUNT] = {
-            [MATERIAL_TEXTURE_BASE_COLOR]         = aiTextureType_DIFFUSE,
-            [MATERIAL_TEXTURE_NORMAL]             = aiTextureType_NORMALS,
-            [MATERIAL_TEXTURE_METALLIC_ROUGHNESS] = aiTextureType_METALNESS,
-        };
-        PhImage *fallbacks[MATERIAL_TEXTURE_COUNT] = {
-            [MATERIAL_TEXTURE_BASE_COLOR]         = &pOut->whiteImage,
-            [MATERIAL_TEXTURE_NORMAL]             = &pOut->flatNormalImage,
-            [MATERIAL_TEXTURE_METALLIC_ROUGHNESS] = &pOut->whiteImage,
-        };
-
-        MVPDescriptorCreateParams descriptorParams = {
-            .pipeline    = pipeline,
-            .uboPerFrame = &pOut->perFrameMVPUBO,
-            .textureImages[SHADOW_MAP_BINDING]   = &pOut->shadowImage,
-            .textureSamplers[SHADOW_MAP_BINDING] = &pOut->shadowSampler,
-            /* Without a sky, white scaled by ambientColor.w: uniform ambient reflections. */
-            .textureImages[REFLECTION_MAP_BINDING]   = pOut->hasSky ? &pOut->reflectionImage : &pOut->whiteImage,
-            .textureSamplers[REFLECTION_MAP_BINDING] = pOut->hasSky ? &pOut->skySampler : &pOut->fallbackSampler,
-        };
-        for (uint32_t t = 0; t < MATERIAL_TEXTURE_COUNT; t++)
+        PhMesh *mesh = &meshes[m];
+        for (uint32_t i = 0; i < mesh->materials.len; i++)
         {
-            uint32_t handle = mat->textureHandles[textureTypes[t]];
-            if (handle != PH_MATERIAL_NO_TEXTURE)
+            PhMaterial *mat = &mesh->materials.data[i];
+
+            const unsigned textureTypes[MATERIAL_TEXTURE_COUNT] = {
+                [MATERIAL_TEXTURE_BASE_COLOR]         = aiTextureType_DIFFUSE,
+                [MATERIAL_TEXTURE_NORMAL]             = aiTextureType_NORMALS,
+                [MATERIAL_TEXTURE_METALLIC_ROUGHNESS] = aiTextureType_METALNESS,
+            };
+            PhImage *fallbacks[MATERIAL_TEXTURE_COUNT] = {
+                [MATERIAL_TEXTURE_BASE_COLOR]         = &pOut->whiteImage,
+                [MATERIAL_TEXTURE_NORMAL]             = &pOut->flatNormalImage,
+                [MATERIAL_TEXTURE_METALLIC_ROUGHNESS] = &pOut->whiteImage,
+            };
+
+            MVPDescriptorCreateParams descriptorParams = {
+                .pipeline    = pipeline,
+                .uboPerFrame = &pOut->perFrameMVPUBO,
+                .textureImages[SHADOW_MAP_BINDING]   = &pOut->shadowImage,
+                .textureSamplers[SHADOW_MAP_BINDING] = &pOut->shadowSampler,
+                /* Without a sky, white scaled by ambientColor.w: uniform ambient reflections. */
+                .textureImages[REFLECTION_MAP_BINDING]   = pOut->hasSky ? &pOut->reflectionImage : &pOut->whiteImage,
+                .textureSamplers[REFLECTION_MAP_BINDING] = pOut->hasSky ? &pOut->skySampler : &pOut->fallbackSampler,
+            };
+            for (uint32_t t = 0; t < MATERIAL_TEXTURE_COUNT; t++)
             {
-                descriptorParams.textureImages[t]   = &mat->textures.data[handle].image;
-                descriptorParams.textureSamplers[t] = &mat->textures.data[handle].imageSampler;
+                uint32_t handle = mat->textureHandles[textureTypes[t]];
+                if (handle != PH_MATERIAL_NO_TEXTURE)
+                {
+                    descriptorParams.textureImages[t]   = &mat->textures.data[handle].image;
+                    descriptorParams.textureSamplers[t] = &mat->textures.data[handle].imageSampler;
+                }
+                else
+                {
+                    descriptorParams.textureImages[t]   = fallbacks[t];
+                    descriptorParams.textureSamplers[t] = &pOut->fallbackSampler;
+                }
             }
-            else
-            {
-                descriptorParams.textureImages[t]   = fallbacks[t];
-                descriptorParams.textureSamplers[t] = &pOut->fallbackSampler;
-            }
+            PH_CHECK(PH_LOG_ERROR,
+                ph_device_per_frame_register(hDevice,
+                    sizeof(PhDescriptorSet),
+                    _mvp_descriptor_create,
+                    _mvp_descriptor_destroy,
+                    NULL,
+                    &mat->descriptorHandle));
+            PH_CHECK(PH_LOG_ERROR,
+                ph_device_per_frame_create(hDevice, mat->descriptorHandle, &descriptorParams));
         }
-        PH_CHECK(PH_LOG_ERROR,
-            ph_device_per_frame_register(hDevice,
-                sizeof(PhDescriptorSet),
-                _mvp_descriptor_create,
-                _mvp_descriptor_destroy,
-                NULL,
-                &mat->descriptorHandle));
-        PH_CHECK(PH_LOG_ERROR,
-            ph_device_per_frame_create(hDevice, mat->descriptorHandle, &descriptorParams));
     }
 
     return PH_SUCCESS;
@@ -1140,10 +1152,11 @@ static void _light_view_proj(const PhMesh *mesh, const vec4 sunDirection, mat4 o
 }
 
 /* The scene and the sun don't move, so the shadow map is rendered once at startup. */
-static PhStatus renderShadowMap(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *mesh, MVPData *pOut)
+/* The shadow map covers the first mesh, which holds the building; the others sit inside it. */
+static PhStatus renderShadowMap(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *meshes, uint32_t meshCount, MVPData *pOut)
 {
     float texelWorldSize;
-    _light_view_proj(mesh, pOut->mvp.sunDirection, pOut->mvp.lightViewProj, &texelWorldSize);
+    _light_view_proj(&meshes[0], pOut->mvp.sunDirection, pOut->mvp.lightViewProj, &texelWorldSize);
     glm_vec4_copy((vec4){ texelWorldSize, 1.0f / (float)SHADOW_MAP_SIZE, 0.0f, 0.0f }, pOut->mvp.shadowParams);
     PH_LOG_INFO("Shadow map: %dx%d, %.1f cm per texel", SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, texelWorldSize * 100.0f);
 
@@ -1218,18 +1231,22 @@ static PhStatus renderShadowMap(PhDeviceHandle hDevice, PhPipeline *pipeline, Ph
     VkRect2D scissor = { .extent = extent };
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 
-    ShadowPushData push = { .deviceVertexBufferAddress = mesh->gpuVertexBuffer.deviceAddress };
-    glm_mat4_copy(pOut->mvp.lightViewProj, push.lightViewProj);
-    vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
-    vkCmdBindIndexBuffer(cmd, mesh->gpuIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-    for (uint32_t s = 0; s < mesh->subMeshes.len; s++)
+    for (uint32_t m = 0; m < meshCount; m++)
     {
-        /* Blended surfaces (decals, glass) don't cast shadows. Masked ones cast
-         * shadows from their whole geometry, as the shadow pass doesn't sample textures. */
-        PhSubMesh *sub = &mesh->subMeshes.data[s];
-        if (mesh->materials.data[sub->materialHandle].alphaMode == PH_ALPHA_MODE_BLEND)
-            continue;
-        vkCmdDrawIndexed(cmd, sub->numIndices, 1, sub->indicesHandle, 0, 0);
+        PhMesh        *mesh = &meshes[m];
+        ShadowPushData push = { .deviceVertexBufferAddress = mesh->gpuVertexBuffer.deviceAddress };
+        glm_mat4_copy(pOut->mvp.lightViewProj, push.lightViewProj);
+        vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+        vkCmdBindIndexBuffer(cmd, mesh->gpuIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+        for (uint32_t s = 0; s < mesh->subMeshes.len; s++)
+        {
+            /* Blended surfaces (decals, glass) don't cast shadows. Masked ones cast
+             * shadows from their whole geometry, as the shadow pass doesn't sample textures. */
+            PhSubMesh *sub = &mesh->subMeshes.data[s];
+            if (mesh->materials.data[sub->materialHandle].alphaMode == PH_ALPHA_MODE_BLEND)
+                continue;
+            vkCmdDrawIndexed(cmd, sub->numIndices, 1, sub->indicesHandle, 0, 0);
+        }
     }
     vkCmdEndRendering(cmd);
 
@@ -1379,6 +1396,7 @@ static PhStatus _draw_submesh(PhDeviceHandle device, VkCommandBuffer buffer, PhP
 }
 
 typedef struct BlendDraw {
+    uint32_t mesh;
     uint32_t subMesh;
     uint32_t lod;
     float    distanceSq;
@@ -1686,7 +1704,7 @@ static PhStatus _bloom_and_tonemap(PhDeviceHandle device, VkCommandBuffer buffer
  * SSGI from depth (and direct light), composite (direct + response * (ambient * AO +
  * bounce)) into the HDR colour target with the blended surfaces on top, then bloom
  * and the final pass to the swapchain image. */
-PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameTargets *targets, PhMesh *mesh, PhImage *image, PhImage *depthImage, PhSemaphore *pWait, PhSemaphore *pSignal, MVPData *pMVP)
+PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameTargets *targets, PhMesh *meshes, uint32_t meshCount, PhImage *image, PhImage *depthImage, PhSemaphore *pWait, PhSemaphore *pSignal, MVPData *pMVP)
 {
     PhCommandBuffer buffer = { 0 };
     PhSemaphore finishedSemaphore = { 0 };
@@ -1709,7 +1727,6 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
 
     PushData pushData = {
         .deviceUBOAddress = pUbo->ubo.deviceAddress,
-        .deviceVertexBufferAddress = mesh->gpuVertexBuffer.deviceAddress,
         .lightsAddress = pMVP->lightCount ? pMVP->lightBuffer.deviceAddress : 0,
         .lightCount = pMVP->lightCount,
     };
@@ -1765,43 +1782,52 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     vkCmdBeginRendering(buffer, &sceneInfo);
     _set_viewport(buffer, extent);
 
-    VkDeviceSize offset = 0;
-    vkCmdBindVertexBuffers(buffer, 0, 1, &mesh->gpuVertexBuffer.buffer, &offset);
-    vkCmdBindIndexBuffer(buffer, mesh->gpuIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-
     /* Opaque and alpha-tested surfaces; blended ones are collected and drawn last,
      * from far to near, so each blends over what's behind it. */
-    PhPipeline *bound      = NULL;
-    BlendDraw  *blendDraws = malloc(sizeof(BlendDraw) * (mesh->subMeshes.len ? mesh->subMeshes.len : 1));
+    PhPipeline *bound          = NULL;
+    size_t      totalSubMeshes = 0;
+    for (uint32_t m = 0; m < meshCount; m++)
+        totalSubMeshes += meshes[m].subMeshes.len;
+    BlendDraw  *blendDraws = malloc(sizeof(BlendDraw) * (totalSubMeshes ? totalSubMeshes : 1));
     uint32_t    blendCount = 0;
     PH_CHECK_OR_RETURN(PH_LOG_ERROR, blendDraws != NULL, PH_ERR_OUT_OF_MEMORY);
 
     ViewCull view;
     _view_cull_init(pMVP, extent, &view);
 
-    for (uint32_t s = 0; s < mesh->subMeshes.len; s++)
+    for (uint32_t m = 0; m < meshCount; m++)
     {
-        PhSubMesh  *sub = &mesh->subMeshes.data[s];
-        PhMaterial *mat = &mesh->materials.data[sub->materialHandle];
-        int         lod = _submesh_lod(&view, sub);
-        if (lod < 0)
+        PhMesh *mesh = &meshes[m];
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(buffer, 0, 1, &mesh->gpuVertexBuffer.buffer, &offset);
+        vkCmdBindIndexBuffer(buffer, mesh->gpuIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+        pushData.deviceVertexBufferAddress = mesh->gpuVertexBuffer.deviceAddress;
+
+        for (uint32_t s = 0; s < mesh->subMeshes.len; s++)
         {
-            g_drawStats.chunksCulled++;
-            continue;
+            PhSubMesh  *sub = &mesh->subMeshes.data[s];
+            PhMaterial *mat = &mesh->materials.data[sub->materialHandle];
+            int         lod = _submesh_lod(&view, sub);
+            if (lod < 0)
+            {
+                g_drawStats.chunksCulled++;
+                continue;
+            }
+            if (mat->alphaMode == PH_ALPHA_MODE_BLEND)
+            {
+                vec3 center;
+                glm_vec3_center(sub->boundsMin, sub->boundsMax, center);
+                blendDraws[blendCount++] = (BlendDraw){
+                    .mesh       = m,
+                    .subMesh    = s,
+                    .lod        = (uint32_t)lod,
+                    .distanceSq = glm_vec3_distance2(center, pMVP->mvp.cameraPosition),
+                };
+                continue;
+            }
+            PhPipeline *pipeline = mat->doubleSided ? &pipelines->opaqueTwoSided : &pipelines->opaque;
+            PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, pipeline, &bound, mesh, s, (uint32_t)lod, &pushData));
         }
-        if (mat->alphaMode == PH_ALPHA_MODE_BLEND)
-        {
-            vec3 center;
-            glm_vec3_center(sub->boundsMin, sub->boundsMax, center);
-            blendDraws[blendCount++] = (BlendDraw){
-                .subMesh    = s,
-                .lod        = (uint32_t)lod,
-                .distanceSq = glm_vec3_distance2(center, pMVP->mvp.cameraPosition),
-            };
-            continue;
-        }
-        PhPipeline *pipeline = mat->doubleSided ? &pipelines->opaqueTwoSided : &pipelines->opaque;
-        PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, pipeline, &bound, mesh, s, (uint32_t)lod, &pushData));
     }
 
     /* Sky at the far plane: only passes the depth test where nothing was drawn. */
@@ -1984,9 +2010,19 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
 
     bound = NULL;
     qsort(blendDraws, blendCount, sizeof(BlendDraw), _blend_draw_far_first);
+    uint32_t boundMesh = UINT32_MAX;
     for (uint32_t i = 0; i < blendCount; i++)
+    {
+        PhMesh *mesh = &meshes[blendDraws[i].mesh];
+        if (blendDraws[i].mesh != boundMesh)
+        {
+            vkCmdBindIndexBuffer(buffer, mesh->gpuIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+            pushData.deviceVertexBufferAddress = mesh->gpuVertexBuffer.deviceAddress;
+            boundMesh = blendDraws[i].mesh;
+        }
         PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, &pipelines->blend, &bound, mesh, blendDraws[i].subMesh,
                                                blendDraws[i].lod, &pushData));
+    }
     free(blendDraws);
 
     /* Scattering over everything: scene * transmittance + scattered light. Blended
@@ -2038,7 +2074,7 @@ int main(void) {
     FrameTargets frameTargets                   = { 0 };
     PhImage presentImage                        = { 0 };
     PhPerFrameResourceHandle depthImageHandle   = 0;
-    PhMesh  mesh                                = { 0 };
+    PhMesh  meshes[PH_NUM_ELEMS(k_sceneMeshes)]  = { 0 };
     MVPData mvp                                 = { 0 };
     size_t frameIdx                             = 0;
     size_t frameCount                           = 0;
@@ -2277,7 +2313,8 @@ int main(void) {
     tonemapOptions.pColorAttachmentFormats = &colorFormat;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, tonemapOptions, &pipelines.tonemap));
     PH_CHECK(PH_LOG_ERROR, ph_device_create_staging_buffer(chosenDevice, 1024*1024*256));
-    PH_CHECK(PH_LOG_ERROR, ph_mesh_create_from_file(chosenDevice, ASSET_DIR "/sponza/main_sponza/NewSponza_Main_glTF_003.gltf", &mesh));
+    for (uint32_t m = 0; m < SCENE_MESH_COUNT; m++)
+        PH_CHECK(PH_LOG_ERROR, ph_mesh_create_from_file(chosenDevice, k_sceneMeshes[m], &meshes[m]));
 
     PhExtent2D extent;
     PH_CHECK(PH_LOG_ERROR, ph_device_extent_get(chosenDevice, &extent));
@@ -2300,14 +2337,14 @@ int main(void) {
     shadowOptions.pShaders                                = &shadowShader;
     shadowOptions.shaderCount                             = 1;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, shadowOptions, &shadowPipeline));
-    PH_CHECK(PH_LOG_ERROR, createLanternLights(chosenDevice, &mesh, &mvp));
+    PH_CHECK(PH_LOG_ERROR, createLanternLights(chosenDevice, &meshes[0], &mvp));
     /* The sky may replace this with the direction of the sun it shows. */
     glm_vec4_copy((vec4)SUN_DIRECTION, mvp.mvp.sunDirection);
     PH_CHECK(PH_LOG_ERROR, loadSky(chosenDevice, &pipelines.sky, &mvp));
     /* Also waits for the light buffer and sky uploads. */
-    PH_CHECK(PH_LOG_ERROR, renderShadowMap(chosenDevice, &shadowPipeline, &mesh, &mvp));
+    PH_CHECK(PH_LOG_ERROR, renderShadowMap(chosenDevice, &shadowPipeline, meshes, SCENE_MESH_COUNT, &mvp));
 
-    PH_CHECK(PH_LOG_ERROR, initMVP(chosenDevice, &pipelines.opaque, &mesh, &mvp));
+    PH_CHECK(PH_LOG_ERROR, initMVP(chosenDevice, &pipelines.opaque, meshes, SCENE_MESH_COUNT, &mvp));
     mvp.mvp.displayParams[0] = displayPeak;
 
 
@@ -2326,7 +2363,7 @@ int main(void) {
         PH_CHECK(PH_LOG_ERROR, ph_device_camera_view_get(chosenDevice, mvp.mvp.view));
         PH_CHECK(PH_LOG_ERROR, updateMVP(chosenDevice, &mvp, frameIdx));
         memset(&g_drawStats, 0, sizeof(g_drawStats));
-        PH_CHECK(PH_LOG_ERROR, renderTriangle(chosenDevice, &pipelines, &frameTargets, &mesh, &presentImage, pDepthImage, &presentImage.readySemaphore, &renderSemaphore, &mvp));
+        PH_CHECK(PH_LOG_ERROR, renderTriangle(chosenDevice, &pipelines, &frameTargets, meshes, SCENE_MESH_COUNT, &presentImage, pDepthImage, &presentImage.readySemaphore, &renderSemaphore, &mvp));
         PH_CHECK(PH_LOG_ERROR, ph_device_present(chosenDevice, &renderSemaphore, 1UL));
         ph_window_poll_events(hWindow);
 

@@ -152,7 +152,7 @@ add_custom_command(
     USES_TERMINAL
 )
 
-# Bake the Sponza geometry once: the assimp import and processing (~0.7 s at
+# Bake the Sponza geometry (and the curtains add-on) once: the assimp import and processing (~0.7 s at
 # every launch otherwise) happen here, and the app loads the result
 # directly. Depending on the tool target re-bakes whenever Photon's mesh
 # code changes.
@@ -164,6 +164,14 @@ add_custom_command(
     COMMAND $<TARGET_FILE:photon_bake_mesh> ${SPONZA_GLTF} ${SPONZA_MESH}
     COMMENT "Baking Sponza geometry"
 )
+set(CURTAINS_GLTF ${SPONZA_DIR}/pkg_a_curtains/NewSponza_Curtains_glTF.gltf)
+set(CURTAINS_MESH ${SPONZA_DIR}/pkg_a_curtains/NewSponza_Curtains_glTF.phmesh)
+add_custom_command(
+    OUTPUT  ${CURTAINS_MESH}
+    DEPENDS ${CURTAINS_STAMP} photon_bake_mesh
+    COMMAND $<TARGET_FILE:photon_bake_mesh> ${CURTAINS_GLTF} ${CURTAINS_MESH}
+    COMMENT "Baking Sponza curtains geometry"
+)
 
-add_custom_target(${PROJECT_NAME}Assets DEPENDS ${SPONZA_STAMP} ${CURTAINS_STAMP} ${KTX2_STAMP} ${SPONZA_MESH})
+add_custom_target(${PROJECT_NAME}Assets DEPENDS ${SPONZA_STAMP} ${CURTAINS_STAMP} ${KTX2_STAMP} ${SPONZA_MESH} ${CURTAINS_MESH})
 add_dependencies(${PROJECT_NAME} ${PROJECT_NAME}Assets)
