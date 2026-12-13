@@ -1,4 +1,4 @@
-// Combines the scene targets and tonemaps to the screen:
+// Combines the scene targets and maps them to the display:
 // direct + response * (ambient light * AO + bounce light), with AO and bounce blurred.
 #include "screenspace.slang"
 
@@ -74,5 +74,5 @@ float4 fragMain(FullscreenOutput input)
     float3 bounce = giSum / giWeightSum * pushData.giStrength;
 
     float3 color = direct + response * (frame.ambientColor.rgb * ao + bounce);
-    return float4(tonemapACES(color), 1.0);
+    return float4(tonemapDisplay(color, frame.displayParams.x), 1.0);
 }

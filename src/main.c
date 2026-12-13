@@ -111,6 +111,13 @@ typedef struct ShadowPushData {
 #define SSGI_DIVISOR    2       /* bounce light resolution: 1 full, 2 half */
 #define GI_STRENGTH     1.0f    /* 0 disables bounce light */
 
+/* HDR output (macOS EDR): scene brightness above SDR white goes up to HDR_PEAK times
+ * brighter, where the display allows it. HDR_PEAK is a fixed guess at the headroom:
+ * XDR displays manage about 4-16x depending on the brightness setting. Without an
+ * HDR-capable display the swapchain falls back to SDR. */
+#define HDR_OUTPUT      1
+#define HDR_PEAK        4.0f
+
 /* Level of detail: each chunk draws its coarsest LOD whose geometric error
  * projects to at most this many pixels on screen. */
 #define LOD_PIXEL_ERROR 1.0f
@@ -319,6 +326,7 @@ typedef struct MVP {
     vec4 shadowParams;
     vec4 ambientColor;
     mat4 invProjection;
+    vec4 displayParams;     /* x: display peak relative to SDR white, 1 for SDR */
 } MVP;
 
 /* Descriptor bindings: the material's textures, then the shadow map. */
@@ -1362,18 +1370,25 @@ int main(void) {
 
     PH_CHECK(PH_LOG_ERROR, ph_devices_enumerate(hInstance, deviceCaps, &deviceInfos));
 
+    chosenDevice = deviceInfos.ptr[0].handle;
+
+    /* Linear extended sRGB: 1.0 is SDR white, larger values are brighter than it. */
+    VkSurfaceFormatKHR hdrFormat = { VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT };
+    VkSurfaceFormatKHR sdrFormat = { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+    bool hdr = false;
+    if (HDR_OUTPUT)
+        PH_CHECK(PH_LOG_ERROR, ph_device_surface_format_supported(chosenDevice, hWindow, hdrFormat, &hdr));
+    float displayPeak = hdr ? HDR_PEAK : 1.0f;
+    PH_LOG_INFO("Output: %s", hdr ? "HDR (extended linear sRGB)" : "SDR");
+
     presentOptions = (PhPresentOptions) {
-        .format = {
-            .format = VK_FORMAT_B8G8R8A8_SRGB,
-            .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-        },
+        .format = hdr ? hdrFormat : sdrFormat,
         .mode = VK_PRESENT_MODE_FIFO_KHR
     };
-    chosenDevice = deviceInfos.ptr[0].handle;
     PH_CHECK(PH_LOG_ERROR, ph_device_window_attach(chosenDevice, hWindow, presentOptions));
     PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(deviceInfos.ptr[0].handle, SHADER_DIR "/triangle.spv", &triangleShader));
 
-    VkFormat colorFormat = VK_FORMAT_B8G8R8A8_SRGB;
+    VkFormat colorFormat = presentOptions.format.format;
     PhColorBlendAttachmentOptions blendAttachment = PH_COLOR_BLEND_ATTACHMENT_OPTIONS_DEFAULT;
     /* The scene pass writes two HDR targets: direct and ambient light. */
     VkFormat sceneFormats[2] = { HDR_FORMAT, HDR_FORMAT };
@@ -1516,6 +1531,7 @@ int main(void) {
     PH_CHECK(PH_LOG_ERROR, renderShadowMap(chosenDevice, &shadowPipeline, &mesh, &mvp));
 
     PH_CHECK(PH_LOG_ERROR, initMVP(chosenDevice, &pipelines.opaque, &mesh, &mvp));
+    mvp.mvp.displayParams[0] = displayPeak;
 
 
     while(!ph_window_should_close(hWindow))
