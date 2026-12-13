@@ -41,6 +41,8 @@ Sampler2D normalTexture;
 Sampler2D metallicRoughnessTexture;
 [[vk::binding(3, 0)]]
 Sampler2DShadow shadowMap;
+[[vk::binding(4, 0)]]
+Sampler2D reflectionMap; // the sky prefiltered for GGX: level i is roughness i / (levels - 1)
 
 struct VertexOutput
 {
@@ -107,6 +109,30 @@ float3 shadeLight(float3 N, float3 V, float3 L, float3 baseColor, float metallic
     return (diffuse + specular) * NdotL;
 }
 
+// Sky reflection along R for the given roughness, from the prefiltered reflection map
+// (equirectangular, without the sky's yaw, which the bake applied).
+float3 sampleReflection(float3 R, float roughness)
+{
+    uint width, height, levels;
+    reflectionMap.GetDimensions(0, width, height, levels);
+    float u = atan2(-R.z, -R.x) / (2.0 * PI) + 0.5;
+    float v = acos(clamp(R.y, -1.0, 1.0)) / PI;
+    return reflectionMap.SampleLevel(float2(u, v), roughness * float(levels - 1)).rgb;
+}
+
+// Split-sum environment BRDF, analytic fit (Karis, "Physically Based Shading on
+// Mobile"): the share of the prefiltered reflection a surface returns, by f0,
+// roughness and view angle. Fresnel brightens it at grazing angles.
+float3 environmentBRDF(float3 f0, float roughness, float NdotV)
+{
+    const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
+    float4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+    float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + ab.y;
+}
+
 // Fraction of sunlight reaching a point: 3x3 PCF over hardware-filtered depth compares
 float sunVisibility(Frame frame, float3 worldPosition, float3 geometricNormal, float NdotL)
 {
@@ -130,6 +156,7 @@ struct SurfaceLight
 {
     float3 direct;  // sun, point lights and emission
     float3 ambient; // response to ambient and bounce light (roughly albedo); lit in composite
+    float3 reflection; // sky reflection; occluded in composite
     float opacity;
 };
 
@@ -199,10 +226,15 @@ SurfaceLight shadeSurface(VertexOutput input, bool isFrontFace)
         color += shadeLight(N, V, Lp, baseColor.rgb, metallic, alpha, f0) * radiance;
     }
 
-    // Constant ambient until there is image-based lighting
-    float3 ambientDiffuse = baseColor.rgb * (1.0 - metallic);
-    float3 ambientSpecular = f0 * (1.0 - roughness * 0.5);
-    result.ambient = ambientDiffuse + ambientSpecular;
+    // Ambient: diffuse response to the constant ambient light, and the sky's reflection,
+    // scaled like the ambient light so interiors aren't lit by the full open sky.
+    // Reflections pointing below the surface's own plane fade out (horizon occlusion).
+    float NdotV = max(dot(N, V), 1e-4);
+    float3 R = reflect(-V, N);
+    float horizon = saturate(1.0 + 1.1 * dot(R, geometricNormal));
+    float3 specularWeight = environmentBRDF(f0, roughness, NdotV);
+    result.ambient = baseColor.rgb * (1.0 - metallic) * (1.0 - specularWeight);
+    result.reflection = sampleReflection(R, roughness) * specularWeight * (horizon * horizon * frame.ambientColor.w);
     result.direct = color + pushData.emissive.rgb;
     return result;
 }

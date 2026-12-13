@@ -1,5 +1,6 @@
 // Combines the scene targets into the HDR colour target:
-// direct + response * (ambient light * AO + bounce light), with AO and bounce blurred.
+// direct + response * (ambient light * AO + bounce light) + reflection * AO, with AO and
+// bounce blurred.
 #include "screenspace.slang"
 
 struct CompositePushData
@@ -23,6 +24,8 @@ Sampler2D aoTexture;
 Sampler2D depthTexture;
 [[vk::binding(4, 0)]]
 Sampler2D giTexture; // lower resolution, bilinear filtering
+[[vk::binding(5, 0)]]
+Sampler2D reflectionTexture;
 
 [shader("vertex")]
 FullscreenOutput vertMain(uint vertexID: SV_VertexID)
@@ -73,6 +76,8 @@ float4 fragMain(FullscreenOutput input)
     float ao = lerp(1.0, aoSum / aoWeightSum, pushData.aoStrength);
     float3 bounce = giSum / giWeightSum * pushData.giStrength;
 
-    float3 color = direct + response * (frame.ambientColor.rgb * ao + bounce);
+    // Reflections are occluded like ambient light: a crude but cheap specular occlusion.
+    float3 reflection = reflectionTexture.SampleLevel(input.uv, 0.0).rgb * ao;
+    float3 color = direct + response * (frame.ambientColor.rgb * ao + bounce) + reflection;
     return float4(color, 1.0);
 }

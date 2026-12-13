@@ -8,6 +8,6 @@ float4 fragMain(VertexOutput input, bool isFrontFace: SV_IsFrontFace)
 {
     SurfaceLight light = shadeSurface(input, isFrontFace);
     Frame frame = *pushData.pFrame;
-    float3 color = light.direct + light.ambient * frame.ambientColor.rgb;
+    float3 color = light.direct + light.ambient * frame.ambientColor.rgb + light.reflection;
     return float4(color, light.opacity);
 }

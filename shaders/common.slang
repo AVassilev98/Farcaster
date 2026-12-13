@@ -57,7 +57,7 @@ struct Frame
     float4 sunColor;     // rgb: radiance
     float4x4 lightViewProj;
     float4 shadowParams; // x: shadow map texel size in world units, y: 1 / shadow map resolution
-    float4 ambientColor; // rgb: constant ambient radiance, tinted by the sky
+    float4 ambientColor; // rgb: constant ambient radiance, tinted by the sky; w: reflection map scale
     float4x4 invProjection;
     float4 displayParams; // x: display peak relative to SDR white, 1 for SDR output
     float4x4 reprojection; // view space -> last frame's unjittered clip space

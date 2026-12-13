@@ -116,6 +116,7 @@ typedef struct BloomSets {
 typedef struct FrameTargets {
     PhPerFrameResourceHandle direct;        /* HDR: sun, point lights, emission, sky */
     PhPerFrameResourceHandle ambient;       /* HDR: response to ambient and bounce light */
+    PhPerFrameResourceHandle reflection;    /* HDR: sky reflection, before occlusion */
     PhPerFrameResourceHandle ao;            /* ambient occlusion */
     PhPerFrameResourceHandle gi;            /* HDR: bounce irradiance / pi */
     PhPerFrameResourceHandle ssaoSets;      /* descriptor sets, rewritten each frame */
@@ -196,6 +197,17 @@ typedef struct CompositePushData {
 #define SKY_PATH        ASSET_DIR "/sponza/main_sponza/textures/kloppenheim_05_4k.hdr"
 #define SKY_INTENSITY   1.0f
 #define SKY_YAW         0.0f    /* radians */
+
+/* Sky reflections: the sky prefiltered for rough reflections, baked at startup. */
+#define REFLECTION_LEVELS       5       /* level i is for roughness i / (levels - 1) */
+#define REFLECTION_WIDTH        256     /* level 0; each level halves */
+#define REFLECTION_SAMPLES      128     /* GGX samples per texel */
+/* Sky radiance is clamped to this before filtering, which removes the sun: its
+ * highlight comes from the sun light, and would otherwise count twice. */
+#define REFLECTION_MAX_RADIANCE SKY_SUN_MIN_RADIANCE
+/* 1: reflections dimmed from the open sky as much as the ambient light is (the scene
+ * is mostly enclosed). Higher is shinier. */
+#define REFLECTION_INTENSITY    3.0f
 
 typedef struct SkyPushData {
     mat4 invViewProj;
@@ -356,6 +368,7 @@ static PhStatus initFrameTargets(PhDeviceHandle hDevice, ScenePipelines *pipelin
     PH_CHECK(PH_LOG_ERROR, ph_device_extent_get(hDevice, &extent));
     PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 1, &pOut->direct));
     PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 1, &pOut->ambient));
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 1, &pOut->reflection));
     PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, AO_FORMAT, 1, &pOut->ao));
     /* Bounce light is soft and blurred anyway: half resolution, a quarter of the cost. */
     PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, SSGI_DIVISOR, &pOut->gi));
@@ -414,7 +427,8 @@ typedef struct MVP {
 /* Descriptor bindings: the material's textures, then the shadow map. */
 enum { MATERIAL_TEXTURE_BASE_COLOR, MATERIAL_TEXTURE_NORMAL, MATERIAL_TEXTURE_METALLIC_ROUGHNESS, MATERIAL_TEXTURE_COUNT };
 #define SHADOW_MAP_BINDING MATERIAL_TEXTURE_COUNT
-#define DESCRIPTOR_IMAGE_COUNT (MATERIAL_TEXTURE_COUNT + 1)
+#define REFLECTION_MAP_BINDING (MATERIAL_TEXTURE_COUNT + 1)
+#define DESCRIPTOR_IMAGE_COUNT (MATERIAL_TEXTURE_COUNT + 2)
 
 typedef struct MVPDescriptorCreateParams {
     PhPipeline *pipeline;
@@ -437,6 +451,7 @@ typedef struct MVPData {
     PhImage skyImage;
     PhSampler skySampler;
     PhDescriptorSet skySet;
+    PhImage reflectionImage;    /* prefiltered sky; only with hasSky */
     mat4 previousViewProj;  /* unjittered */
     uint32_t frameNumber;
 } MVPData;
@@ -562,6 +577,9 @@ static PhStatus initMVP(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *me
             .uboPerFrame = &pOut->perFrameMVPUBO,
             .textureImages[SHADOW_MAP_BINDING]   = &pOut->shadowImage,
             .textureSamplers[SHADOW_MAP_BINDING] = &pOut->shadowSampler,
+            /* Without a sky, white scaled by ambientColor.w: uniform ambient reflections. */
+            .textureImages[REFLECTION_MAP_BINDING]   = pOut->hasSky ? &pOut->reflectionImage : &pOut->whiteImage,
+            .textureSamplers[REFLECTION_MAP_BINDING] = pOut->hasSky ? &pOut->skySampler : &pOut->fallbackSampler,
         };
         for (uint32_t t = 0; t < MATERIAL_TEXTURE_COUNT; t++)
         {
@@ -692,9 +710,243 @@ static uint16_t _float_to_half(float f)
 
 /* Loads the sky, uploads it as RGBA16F, and tints the ambient light with the average
  * colour of the upper hemisphere. Without a sky the ambient light stays white. */
+/* ---- Sky reflection bake ------------------------------------------------- */
+
+typedef struct EnvLevel {
+    float   *rgb;
+    uint32_t width;
+    uint32_t height;
+} EnvLevel;
+
+/* Equirectangular direction <-> uv without the sky's yaw (the inverse of
+ * _equirect_direction at yaw 0), matching sampleReflection in shading.slang. */
+static void _env_direction(float u, float v, vec3 out)
+{
+    float phi   = 2.0f * GLM_PIf * (u - 0.5f);
+    float theta = GLM_PIf * v;
+    out[0] = -sinf(theta) * cosf(phi);
+    out[1] = cosf(theta);
+    out[2] = -sinf(theta) * sinf(phi);
+}
+
+/* uv in the sky image, which is rotated by SKY_YAW. */
+static void _sky_uv(const vec3 d, float *pU, float *pV)
+{
+    float u = atan2f(-d[2], -d[0]) / (2.0f * GLM_PIf) + 0.5f + SKY_YAW / (2.0f * GLM_PIf);
+    *pU = u - floorf(u);
+    *pV = acosf(glm_clamp(d[1], -1.0f, 1.0f)) / GLM_PIf;
+}
+
+/* Bilinear, wrapping horizontally and clamped vertically. */
+static void _env_sample(const EnvLevel *l, float u, float v, float out[3])
+{
+    float x  = u * (float)l->width - 0.5f, y = v * (float)l->height - 0.5f;
+    float x0 = floorf(x), y0 = floorf(y);
+    float fx = x - x0, fy = y - y0;
+    out[0] = out[1] = out[2] = 0.0f;
+    for (int dy = 0; dy < 2; dy++)
+        for (int dx = 0; dx < 2; dx++)
+        {
+            int xi = ((int)x0 + dx) % (int)l->width;
+            if (xi < 0)
+                xi += (int)l->width;
+            int yi = glm_clamp((int)y0 + dy, 0, (int)l->height - 1);
+            float w = (dx ? fx : 1.0f - fx) * (dy ? fy : 1.0f - fy);
+            const float *p = &l->rgb[((size_t)yi * l->width + (size_t)xi) * 3];
+            for (int c = 0; c < 3; c++)
+                out[c] += w * p[c];
+        }
+}
+
+/* Trilinear over a mip pyramid. */
+static void _env_sample_lod(const EnvLevel *mips, uint32_t count, const vec3 d, float lod, float out[3])
+{
+    float u, v;
+    _sky_uv(d, &u, &v);
+    lod = glm_clamp(lod, 0.0f, (float)(count - 1));
+    uint32_t l0 = (uint32_t)lod, l1 = l0 + 1 < count ? l0 + 1 : l0;
+    float    t  = lod - (float)l0;
+    float a[3], b[3];
+    _env_sample(&mips[l0], u, v, a);
+    _env_sample(&mips[l1], u, v, b);
+    for (int c = 0; c < 3; c++)
+        out[c] = a[c] + (b[c] - a[c]) * t;
+}
+
+static float _radical_inverse(uint32_t bits)
+{
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return (float)bits * 2.3283064365386963e-10f;
+}
+
+/* GGX prefilter of one direction (N = V = R), with filtered importance sampling (Křivánek
+ * and Colbert, GPU Gems 3 ch. 20): each sample reads a blurrier source level where it
+ * stands for a larger solid angle, which removes the noise of too few samples. */
+static void _env_prefilter(const EnvLevel *mips, uint32_t count, const vec3 N, float roughness, float out[3])
+{
+    float alpha  = roughness * roughness;
+    float a2     = alpha * alpha;
+    float texelSolidAngle = 4.0f * GLM_PIf / (float)(mips[0].width * mips[0].height);
+
+    vec3 up = { 0.0f, 1.0f, 0.0f }, T, B;
+    if (fabsf(N[1]) > 0.999f)
+        glm_vec3_copy((vec3){ 1.0f, 0.0f, 0.0f }, up);
+    glm_vec3_cross(up, (float *)N, T);
+    glm_vec3_normalize(T);
+    glm_vec3_cross((float *)N, T, B);
+
+    float sum[3] = { 0.0f, 0.0f, 0.0f }, weight = 0.0f;
+    for (uint32_t i = 0; i < REFLECTION_SAMPLES; i++)
+    {
+        float xi0      = (float)i / (float)REFLECTION_SAMPLES;
+        float xi1      = _radical_inverse(i);
+        float phi      = 2.0f * GLM_PIf * xi0;
+        float cosTheta = sqrtf((1.0f - xi1) / (1.0f + (a2 - 1.0f) * xi1));
+        float sinTheta = sqrtf(1.0f - cosTheta * cosTheta);
+        vec3  H;
+        for (int c = 0; c < 3; c++)
+            H[c] = T[c] * sinTheta * cosf(phi) + B[c] * sinTheta * sinf(phi) + N[c] * cosTheta;
+        float NdotH = cosTheta;
+        vec3  L;
+        for (int c = 0; c < 3; c++)
+            L[c] = 2.0f * NdotH * H[c] - N[c];
+        float NdotL = glm_vec3_dot((float *)N, L);
+        if (NdotL <= 0.0f)
+            continue;
+
+        /* pdf of L is D(h) / 4 with V = N; the sample covers 1 / (n * pdf) steradians. */
+        float d   = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+        float D   = a2 / (GLM_PIf * d * d);
+        float sampleSolidAngle = 1.0f / ((float)REFLECTION_SAMPLES * D * 0.25f + 1e-6f);
+        float lod = roughness == 0.0f ? 0.0f : 0.5f * log2f(sampleSolidAngle / texelSolidAngle) + 1.0f;
+
+        float c3[3];
+        _env_sample_lod(mips, count, L, lod, c3);
+        for (int c = 0; c < 3; c++)
+            sum[c] += c3[c] * NdotL;
+        weight += NdotL;
+    }
+    for (int c = 0; c < 3; c++)
+        out[c] = weight > 0.0f ? sum[c] / weight : 0.0f;
+}
+
+/* Prefilters the sky into REFLECTION_LEVELS half-float RGBA levels, packed one after
+ * another, and uploads them as one mipmapped image. */
+static PhStatus _reflection_bake(PhDeviceHandle hDevice, const float *pixels, uint32_t width, uint32_t height, PhImage *pOut)
+{
+    double start = glfwGetTime();
+
+    /* Source pyramid: the sky box-filtered to twice the reflection width, then halved. */
+    EnvLevel mips[16] = { 0 };
+    uint32_t mipCount = 0;
+    uint32_t baseW = 2 * REFLECTION_WIDTH < width ? 2 * REFLECTION_WIDTH : width;
+    uint32_t baseH = baseW / 2 < height ? baseW / 2 : height;
+    PhStatus status = PH_SUCCESS;
+    mips[0] = (EnvLevel){ calloc((size_t)baseW * baseH * 3, sizeof(float)), baseW, baseH };
+    PH_CHECK_OR_RETURN(PH_LOG_ERROR, mips[0].rgb != NULL, PH_ERR_OUT_OF_MEMORY);
+    mipCount = 1;
+    for (uint32_t y = 0; y < baseH; y++)
+        for (uint32_t x = 0; x < baseW; x++)
+        {
+            uint32_t sx0 = x * width / baseW, sx1 = (x + 1) * width / baseW;
+            uint32_t sy0 = y * height / baseH, sy1 = (y + 1) * height / baseH;
+            float   *dst = &mips[0].rgb[((size_t)y * baseW + x) * 3];
+            for (uint32_t sy = sy0; sy < sy1; sy++)
+                for (uint32_t sx = sx0; sx < sx1; sx++)
+                    for (int c = 0; c < 3; c++)
+                        dst[c] += fminf(pixels[((size_t)sy * width + sx) * 4 + c], REFLECTION_MAX_RADIANCE);
+            for (int c = 0; c < 3; c++)
+                dst[c] /= (float)((sx1 - sx0) * (sy1 - sy0));
+        }
+    while (mipCount < PH_NUM_ELEMS(mips) && mips[mipCount - 1].width >= 8 && mips[mipCount - 1].height >= 4)
+    {
+        const EnvLevel *src = &mips[mipCount - 1];
+        EnvLevel        dst = { calloc((size_t)(src->width / 2) * (src->height / 2) * 3, sizeof(float)), src->width / 2, src->height / 2 };
+        if (!dst.rgb)
+        {
+            status = PH_ERR_OUT_OF_MEMORY;
+            goto cleanup;
+        }
+        for (uint32_t y = 0; y < dst.height; y++)
+            for (uint32_t x = 0; x < dst.width; x++)
+                for (int c = 0; c < 3; c++)
+                    dst.rgb[((size_t)y * dst.width + x) * 3 + c] = 0.25f *
+                        (src->rgb[((size_t)(2 * y) * src->width + 2 * x) * 3 + c] +
+                         src->rgb[((size_t)(2 * y) * src->width + 2 * x + 1) * 3 + c] +
+                         src->rgb[((size_t)(2 * y + 1) * src->width + 2 * x) * 3 + c] +
+                         src->rgb[((size_t)(2 * y + 1) * src->width + 2 * x + 1) * 3 + c]);
+        mips[mipCount++] = dst;
+    }
+
+    /* Output levels, packed. */
+    uint64_t offsets[REFLECTION_LEVELS];
+    size_t   totalTexels = 0;
+    uint32_t outW = REFLECTION_WIDTH < baseW ? REFLECTION_WIDTH : baseW;
+    for (uint32_t l = 0; l < REFLECTION_LEVELS; l++)
+    {
+        uint32_t w = outW >> l ? outW >> l : 1, h = (outW / 2) >> l ? (outW / 2) >> l : 1;
+        offsets[l]   = totalTexels * 4 * sizeof(uint16_t);
+        totalTexels += (size_t)w * h;
+    }
+    uint16_t *halves = malloc(totalTexels * 4 * sizeof(uint16_t));
+    if (!halves)
+    {
+        status = PH_ERR_OUT_OF_MEMORY;
+        goto cleanup;
+    }
+    for (uint32_t l = 0; l < REFLECTION_LEVELS; l++)
+    {
+        uint32_t  w = outW >> l ? outW >> l : 1, h = (outW / 2) >> l ? (outW / 2) >> l : 1;
+        float     roughness = (float)l / (float)(REFLECTION_LEVELS - 1);
+        uint16_t *dst = halves + offsets[l] / sizeof(uint16_t);
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++)
+            {
+                vec3 N;
+                _env_direction(((float)x + 0.5f) / (float)w, ((float)y + 0.5f) / (float)h, N);
+                float c3[3];
+                if (l == 0)
+                    _env_sample_lod(mips, mipCount, N, log2f((float)baseW / (float)w), c3);
+                else
+                    _env_prefilter(mips, mipCount, N, roughness, c3);
+                uint16_t *h4 = &dst[((size_t)y * w + x) * 4];
+                for (int c = 0; c < 3; c++)
+                    h4[c] = _float_to_half(c3[c]);
+                h4[3] = 0x3C00;
+            }
+    }
+
+    PhImageCreateInfo info = {
+        .width     = outW,
+        .height    = outW / 2,
+        .mipLevels = REFLECTION_LEVELS,
+        .format    = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .usage     = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .tiling    = VK_IMAGE_TILING_OPTIMAL,
+    };
+    status = ph_device_image_create(hDevice, &info, pOut);
+    if (status == PH_SUCCESS)
+        status = ph_device_image_upload_levels(hDevice, halves, (uint32_t)(totalTexels * 4 * sizeof(uint16_t)),
+                                               offsets, REFLECTION_LEVELS, pOut);
+    free(halves);
+    if (status == PH_SUCCESS)
+        PH_LOG_INFO("Sky reflections: %u levels from %ux%u, baked in %.0f ms", REFLECTION_LEVELS, outW, outW / 2,
+                    (glfwGetTime() - start) * 1000.0);
+
+cleanup:
+    for (uint32_t i = 0; i < mipCount; i++)
+        free(mips[i].rgb);
+    return status;
+}
+
 static PhStatus loadSky(PhDeviceHandle hDevice, PhPipeline *skyPipeline, MVPData *pOut)
 {
-    glm_vec4_copy((vec4){ AMBIENT_INTENSITY, AMBIENT_INTENSITY, AMBIENT_INTENSITY, 0.0f }, pOut->mvp.ambientColor);
+    glm_vec4_copy((vec4){ AMBIENT_INTENSITY, AMBIENT_INTENSITY, AMBIENT_INTENSITY, REFLECTION_INTENSITY * AMBIENT_INTENSITY },
+                  pOut->mvp.ambientColor);
     pOut->hasSky = false;
 
     float   *pixels = NULL;
@@ -714,6 +966,7 @@ static PhStatus loadSky(PhDeviceHandle hDevice, PhPipeline *skyPipeline, MVPData
     }
 
     double sum[3] = { 0.0, 0.0, 0.0 }, weight = 0.0;
+    double clampedLuminance = 0.0;  /* as the reflection map sees the sky: without the sun */
     for (uint32_t y = 0; y < height; y++)
     {
         /* Rows above the horizon, weighted by the solid angle each covers. */
@@ -727,6 +980,8 @@ static PhStatus loadSky(PhDeviceHandle hDevice, PhPipeline *skyPipeline, MVPData
                 h[c] = _float_to_half(p[c]);
                 sum[c] += w * p[c];
             }
+            clampedLuminance += w * (0.2126 * fmin(p[0], REFLECTION_MAX_RADIANCE) + 0.7152 * fmin(p[1], REFLECTION_MAX_RADIANCE) +
+                                     0.0722 * fmin(p[2], REFLECTION_MAX_RADIANCE));
             h[3] = 0x3C00;  /* 1.0 */
             weight += w;
         }
@@ -743,13 +998,23 @@ static PhStatus loadSky(PhDeviceHandle hDevice, PhPipeline *skyPipeline, MVPData
     {
         PH_LOG_WARN("No sun visible in %s; using SUN_DIRECTION", SKY_PATH);
     }
+    PhStatus bakeStatus = _reflection_bake(hDevice, pixels, width, height, &pOut->reflectionImage);
     ph_hdr_image_free(pixels);
+    if (bakeStatus != PH_SUCCESS)
+    {
+        free(halves);
+        PH_CHECK(PH_LOG_ERROR, bakeStatus);
+    }
 
     float avg[3] = { (float)(sum[0] / weight), (float)(sum[1] / weight), (float)(sum[2] / weight) };
     float luminance = 0.2126f * avg[0] + 0.7152f * avg[1] + 0.0722f * avg[2];
     if (luminance > 0.0f)
+    {
         for (int c = 0; c < 3; c++)
             pOut->mvp.ambientColor[c] = AMBIENT_INTENSITY * avg[c] / luminance;
+    }
+    if (clampedLuminance > 0.0)
+        pOut->mvp.ambientColor[3] = (float)(REFLECTION_INTENSITY * AMBIENT_INTENSITY / (clampedLuminance / weight));
     PH_LOG_INFO("Sky: %ux%u, average upper-hemisphere radiance (%.2f, %.2f, %.2f)", width, height, avg[0], avg[1], avg[2]);
 
     PhImageCreateInfo imageInfo = {
@@ -1135,7 +1400,8 @@ static void _set_viewport(VkCommandBuffer buffer, VkExtent2D extent)
 
 /* Points this frame's SSAO, SSGI and composite descriptor sets at this frame's targets. */
 static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, PhImage *depthImage,
-                                 RenderTarget *direct, RenderTarget *ambient, RenderTarget *ao, RenderTarget *gi,
+                                 RenderTarget *direct, RenderTarget *ambient, RenderTarget *reflection,
+                                 RenderTarget *ao, RenderTarget *gi,
                                  PhDescriptorSet *pSsaoSet, PhDescriptorSet *pSsgiSet, PhDescriptorSet *pCompositeSet)
 {
     VkDescriptorImageInfo depthInfo = {
@@ -1145,19 +1411,20 @@ static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, P
     VkDescriptorImageInfo directInfo = {
         targets->pointSampler, direct->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
-    VkDescriptorImageInfo compositeInfos[5] = {
+    VkDescriptorImageInfo compositeInfos[6] = {
         directInfo,
         { targets->pointSampler, ambient->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { targets->pointSampler, ao->image.defaultView,      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         depthInfo,
         { targets->linearSampler, gi->image.defaultView,     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { targets->pointSampler, reflection->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
     };
-    PhDescriptorWrite writes[8] = {
+    PhDescriptorWrite writes[9] = {
         { .set = *pSsaoSet, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &depthInfo },
         { .set = *pSsgiSet, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &depthInfo },
         { .set = *pSsgiSet, .binding = 1, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &directInfo },
     };
-    for (uint32_t i = 0; i < 5; i++)
+    for (uint32_t i = 0; i < 6; i++)
         writes[3 + i] = (PhDescriptorWrite){
             .set = *pCompositeSet, .binding = i, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .count = 1, .pImageInfo = &compositeInfos[i],
@@ -1394,19 +1661,20 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     PhCommandBuffer buffer = { 0 };
     PhSemaphore finishedSemaphore = { 0 };
     PhUBO *pUbo = NULL;
-    RenderTarget *direct, *ambient, *ao, *gi, *color;
+    RenderTarget *direct, *ambient, *reflection, *ao, *gi, *color;
     PhDescriptorSet *pSsaoSet, *pSsgiSet, *pCompositeSet;
 
     PH_CHECK(PH_LOG_ERROR, ph_ubo_per_frame_get(device, &pMVP->perFrameMVPUBO, &pUbo));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->direct, (void **)&direct));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ambient, (void **)&ambient));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->reflection, (void **)&reflection));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ao, (void **)&ao));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->gi, (void **)&gi));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->color, (void **)&color));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ssaoSets, (void **)&pSsaoSet));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ssgiSets, (void **)&pSsgiSet));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->compositeSets, (void **)&pCompositeSet));
-    PH_CHECK(PH_LOG_ERROR, _post_sets_write(device, targets, depthImage, direct, ambient, ao, gi,
+    PH_CHECK(PH_LOG_ERROR, _post_sets_write(device, targets, depthImage, direct, ambient, reflection, ao, gi,
                                             pSsaoSet, pSsgiSet, pCompositeSet));
 
     PushData pushData = {
@@ -1432,6 +1700,8 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
         _image_barrier(ambient->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+        _image_barrier(reflection->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
         _image_barrier(depthImage->image, VK_IMAGE_ASPECT_DEPTH_BIT, 0,
                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL),
@@ -1441,9 +1711,10 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
         0, 0, NULL, 0, NULL, PH_NUM_ELEMS(sceneBarriers), sceneBarriers);
 
-    VkRenderingAttachmentInfo sceneColor[2] = {
+    VkRenderingAttachmentInfo sceneColor[3] = {
         _color_attachment(&direct->image, VK_ATTACHMENT_LOAD_OP_CLEAR),
         _color_attachment(&ambient->image, VK_ATTACHMENT_LOAD_OP_CLEAR),
+        _color_attachment(&reflection->image, VK_ATTACHMENT_LOAD_OP_CLEAR),
     };
     VkRenderingAttachmentInfo sceneDepth = {
         .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -1457,7 +1728,7 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
         .sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea           = { .extent = extent },
         .layerCount           = 1,
-        .colorAttachmentCount = 2,
+        .colorAttachmentCount = PH_NUM_ELEMS(sceneColor),
         .pColorAttachments    = sceneColor,
         .pDepthAttachment     = &sceneDepth,
     };
@@ -1583,6 +1854,8 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
         _image_barrier(gi->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         _image_barrier(ambient->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        _image_barrier(reflection->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         _image_barrier(ao->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
@@ -1736,9 +2009,9 @@ int main(void) {
 
     VkFormat colorFormat = presentOptions.format.format;
     PhColorBlendAttachmentOptions blendAttachment = PH_COLOR_BLEND_ATTACHMENT_OPTIONS_DEFAULT;
-    /* The scene pass writes two HDR targets: direct and ambient light. */
-    VkFormat sceneFormats[2] = { HDR_FORMAT, HDR_FORMAT };
-    PhColorBlendAttachmentOptions sceneBlends[2] = { blendAttachment, blendAttachment };
+    /* The scene pass writes three HDR targets: direct light, ambient response, reflection. */
+    VkFormat sceneFormats[3] = { HDR_FORMAT, HDR_FORMAT, HDR_FORMAT };
+    PhColorBlendAttachmentOptions sceneBlends[3] = { blendAttachment, blendAttachment, blendAttachment };
 
     VkVertexInputAttributeDescription vertexAttributes[] = {
         { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(PhVertex, position) },
@@ -1766,7 +2039,7 @@ int main(void) {
     pipelineOptions.pShaders                = &triangleShader;
     pipelineOptions.shaderCount             = 1UL;
     pipelineOptions.pColorAttachmentFormats = sceneFormats;
-    pipelineOptions.colorAttachmentCount    = 2;
+    pipelineOptions.colorAttachmentCount    = PH_NUM_ELEMS(sceneFormats);
     pipelineOptions.pColorBlendAttachments  = sceneBlends;
 
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, pipelineOptions, &pipelines.opaque));
@@ -1807,7 +2080,7 @@ int main(void) {
     skyOptions.pShaders                           = &skyShader;
     skyOptions.shaderCount                        = 1;
     skyOptions.pColorAttachmentFormats            = sceneFormats;
-    skyOptions.colorAttachmentCount               = 2;
+    skyOptions.colorAttachmentCount               = PH_NUM_ELEMS(sceneFormats);
     skyOptions.pColorBlendAttachments             = sceneBlends;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, skyOptions, &pipelines.sky));
 
