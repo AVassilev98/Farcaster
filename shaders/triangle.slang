@@ -1,8 +1,11 @@
-struct MVP
+struct Frame
 {
     float4x4 model;
     float4x4 view;
     float4x4 projection;
+    float4 cameraPosition;
+    float4 sunDirection; // xyz: direction towards the sun
+    float4 sunColor;     // rgb: radiance, w: ambient intensity
 };
 
 struct Vertex
@@ -10,47 +13,129 @@ struct Vertex
     float3 position;
     float3 normal;
     float2 texCoord;
+    float4 tangent;
 };
 
 struct PushData
 {
     Vertex *pVertexBuffer;
-    MVP *pMvp;
+    Frame *pFrame;
+    float4 baseColorFactor;
+    float metallicFactor;
+    float roughnessFactor;
+    float2 _pad;
 };
 
 [[vk::push_constant]]
 PushData pushData;
 
 [[vk::binding(0, 0)]]
-Sampler2D texture;
+Sampler2D baseColorTexture;
+[[vk::binding(1, 0)]]
+Sampler2D normalTexture;
+[[vk::binding(2, 0)]]
+Sampler2D metallicRoughnessTexture;
 
 struct VertexOutput
 {
     float4 sv_position : SV_Position;
+    float3 worldPosition : POSITION;
     float3 normal : NORMAL;
+    float4 tangent : TANGENT;
     float2 texCoord : TEXCOORD;
 };
+
+static const float PI = 3.14159265359;
 
 [shader("vertex")]
 VertexOutput vertMain(uint vertexID: SV_VertexID)
 {
     Vertex vin = pushData.pVertexBuffer[vertexID];
-    MVP matrices = *pushData.pMvp;
+    Frame frame = *pushData.pFrame;
+
+    float4 world = mul(frame.model, float4(vin.position, 1.0));
+    float3x3 model3 = float3x3(frame.model);
 
     VertexOutput output;
-    float4 pos = float4(vin.position, 1.0);
-    output.sv_position = mul(matrices.projection, mul(matrices.view, mul(matrices.model, pos)));
-    output.normal = vin.normal;
+    output.sv_position = mul(frame.projection, mul(frame.view, world));
+    output.worldPosition = world.xyz;
+    output.normal = mul(model3, vin.normal);
+    output.tangent = float4(mul(model3, vin.tangent.xyz), vin.tangent.w);
     output.texCoord = vin.texCoord;
     return output;
 }
 
+// GGX / Trowbridge-Reitz normal distribution
+float distributionGGX(float NdotH, float alpha)
+{
+    float a2 = alpha * alpha;
+    float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+// Smith-GGX height-correlated visibility term: G / (4 NdotL NdotV)
+float visibilitySmithGGX(float NdotL, float NdotV, float alpha)
+{
+    float a2 = alpha * alpha;
+    float ggxV = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
+    float ggxL = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
+    return 0.5 / max(ggxV + ggxL, 1e-5);
+}
+
+float3 fresnelSchlick(float VdotH, float3 f0)
+{
+    return f0 + (1.0 - f0) * pow(1.0 - VdotH, 5.0);
+}
+
+// Narkowicz's ACES fit; input is linear HDR, output linear [0, 1]
+float3 tonemapACES(float3 x)
+{
+    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+}
+
 [shader("fragment")]
-float4 fragMain(VertexOutput inVert)
+float4 fragMain(VertexOutput input)
     : SV_Target
 {
-    float3 texColor = texture.Sample(inVert.texCoord).rgb;
-    float3 lightDir = normalize(float3(1.0, 1.0, 0.5));
-    float ndotl = max(dot(normalize(inVert.normal), lightDir), 0.15);
-    return float4(texColor * ndotl, 1.0);
+    Frame frame = *pushData.pFrame;
+
+    float4 baseColor = baseColorTexture.Sample(input.texCoord) * pushData.baseColorFactor;
+    // glTF packs roughness in G and metalness in B
+    float4 mr = metallicRoughnessTexture.Sample(input.texCoord);
+    float roughness = clamp(mr.g * pushData.roughnessFactor, 0.045, 1.0);
+    float metallic = saturate(mr.b * pushData.metallicFactor);
+
+    // Tangent space -> world space normal
+    float3 N = normalize(input.normal);
+    float3 T = input.tangent.xyz - N * dot(N, input.tangent.xyz);
+    T = dot(T, T) > 1e-8 ? normalize(T) : float3(0.0);
+    float3 B = cross(N, T) * input.tangent.w;
+    float3 tn = normalTexture.Sample(input.texCoord).xyz * 2.0 - 1.0;
+    float3 mapped = T * tn.x + B * tn.y + N * tn.z;
+    if (dot(mapped, mapped) > 1e-8)
+        N = normalize(mapped);
+
+    float3 V = normalize(frame.cameraPosition.xyz - input.worldPosition);
+
+    float3 L = normalize(frame.sunDirection.xyz);
+    float3 H = normalize(V + L);
+    float NdotL = saturate(dot(N, L));
+    float NdotV = max(dot(N, V), 1e-4);
+    float NdotH = saturate(dot(N, H));
+    float VdotH = saturate(dot(V, H));
+
+    float alpha = roughness * roughness;
+    float3 f0 = lerp(float3(0.04), baseColor.rgb, metallic);
+    float3 F = fresnelSchlick(VdotH, f0);
+    float3 specular = F * distributionGGX(NdotH, alpha) * visibilitySmithGGX(NdotL, NdotV, alpha);
+    float3 diffuse = (1.0 - F) * (1.0 - metallic) * baseColor.rgb / PI;
+
+    float3 color = (diffuse + specular) * frame.sunColor.rgb * NdotL;
+
+    // Constant ambient until there is image-based lighting
+    float3 ambientDiffuse = baseColor.rgb * (1.0 - metallic);
+    float3 ambientSpecular = f0 * (1.0 - roughness * 0.5);
+    color += (ambientDiffuse + ambientSpecular) * frame.sunColor.w;
+
+    return float4(tonemapACES(color), 1.0);
 }

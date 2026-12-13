@@ -19,7 +19,16 @@
 typedef struct PushData {
     uint64_t deviceVertexBufferAddress;
     uint64_t deviceUBOAddress;
+    vec4 baseColorFactor;
+    float metallicFactor;
+    float roughnessFactor;
+    float _pad[2];
 } PushData;
+
+/* Direction towards the sun, from the SUN node in NewSponza_Main_glTF_003.gltf. */
+#define SUN_DIRECTION   { -0.5506f, 0.8281f, -0.1053f, 0.0f }
+/* rgb: sun radiance, w: constant ambient intensity. */
+#define SUN_COLOR       { 4.0f, 3.8f, 3.5f, 0.08f }
 
 static PhStatus _depth_image_create(PhDeviceHandle hDevice, void *userdata, uint32_t frameIndex, void *out)
 {
@@ -63,18 +72,25 @@ typedef struct MVP {
     mat4 model;
     mat4 view;
     mat4 projection;
+    vec4 cameraPosition;
+    vec4 sunDirection;
+    vec4 sunColor;
 } MVP;
+
+enum { MATERIAL_TEXTURE_BASE_COLOR, MATERIAL_TEXTURE_NORMAL, MATERIAL_TEXTURE_METALLIC_ROUGHNESS, MATERIAL_TEXTURE_COUNT };
+
 typedef struct MVPDescriptorCreateParams {
     PhPipeline *pipeline;
     PhUBOPerFrame *uboPerFrame;
-    PhImage *textureImage;
-    PhSampler *textureSampler;
+    PhImage *textureImages[MATERIAL_TEXTURE_COUNT];
+    PhSampler *textureSamplers[MATERIAL_TEXTURE_COUNT];
 } MVPDescriptorCreateParams;
 
 typedef struct MVPData {
     MVP mvp;
     PhUBOPerFrame perFrameMVPUBO;
-    PhImage fallbackImage;
+    PhImage whiteImage;
+    PhImage flatNormalImage;
     PhSampler fallbackSampler;
 } MVPData;
 
@@ -93,21 +109,24 @@ static PhStatus _mvp_descriptor_create(PhDeviceHandle hDevice, void *userdata, u
         .offset = 0,
         .range  = sizeof(MVP),
     };
-    VkDescriptorImageInfo imageInfo = {
-        .sampler     = *params->textureSampler,
-        .imageView   = params->textureImage->defaultView,
-        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    };
-    PhDescriptorWrite writes[] = {
-        {
+    VkDescriptorImageInfo imageInfos[MATERIAL_TEXTURE_COUNT];
+    PhDescriptorWrite writes[MATERIAL_TEXTURE_COUNT];
+    for (uint32_t i = 0; i < MATERIAL_TEXTURE_COUNT; i++)
+    {
+        imageInfos[i] = (VkDescriptorImageInfo){
+            .sampler     = *params->textureSamplers[i],
+            .imageView   = params->textureImages[i]->defaultView,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        writes[i] = (PhDescriptorWrite){
             .set          = *pSet,
-            .binding      = 0,
+            .binding      = i,
             .arrayElement = 0,
             .type         = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .count        = 1,
-            .pImageInfo   = &imageInfo,
-        },
-    };
+            .pImageInfo   = &imageInfos[i],
+        };
+    }
     PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_write(hDevice, writes, PH_NUM_ELEMS(writes)));
 
     return PH_SUCCESS;
@@ -130,27 +149,25 @@ static PhStatus initMVP(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *me
     glm_perspective(glm_rad(0.0f), (float)screenDimensions.width / (float)screenDimensions.height, 0.1f, 1000.0f, pOut->mvp.projection);
     pOut->mvp.projection[1][1] *= -1.0f;
 
-    /* Generate a 256x256 checkerboard fallback texture (RGBA8) */
-    enum { TEX_W = 256, TEX_H = 256, TILE = 16 };
-    uint8_t *pixels = malloc(TEX_W * TEX_H * 4);
-    for (int y = 0; y < TEX_H; y++) {
-        for (int x = 0; x < TEX_W; x++) {
-            uint8_t c = ((x / TILE) + (y / TILE)) % 2 ? 255 : 64;
-            uint8_t *p = &pixels[(y * TEX_W + x) * 4];
-            p[0] = c; p[1] = c; p[2] = c; p[3] = 255;
-        }
-    }
+    glm_vec4_copy((vec4)SUN_DIRECTION, pOut->mvp.sunDirection);
+    glm_vec4_copy((vec4)SUN_COLOR, pOut->mvp.sunColor);
 
+    /* 1x1 stand-ins for textures a material doesn't have, matching glTF's defaults:
+     * white for base colour and metallic-roughness (so the factors apply as-is),
+     * and an unperturbed tangent-space normal. */
     PhImageCreateInfo imgInfo = {
-        .width  = TEX_W,
-        .height = TEX_H,
-        .format = VK_FORMAT_R8G8B8A8_SRGB,
+        .width  = 1,
+        .height = 1,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
         .usage  = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
     };
-    PH_CHECK(PH_LOG_ERROR, ph_device_image_create(hDevice, &imgInfo, &pOut->fallbackImage));
-    PH_CHECK(PH_LOG_ERROR, ph_device_image_upload(hDevice, pixels, TEX_W * TEX_H * 4, &pOut->fallbackImage));
-    free(pixels);
+    const uint8_t white[4]      = { 255, 255, 255, 255 };
+    const uint8_t flatNormal[4] = { 128, 128, 255, 255 };
+    PH_CHECK(PH_LOG_ERROR, ph_device_image_create(hDevice, &imgInfo, &pOut->whiteImage));
+    PH_CHECK(PH_LOG_ERROR, ph_device_image_upload(hDevice, white, sizeof(white), &pOut->whiteImage));
+    PH_CHECK(PH_LOG_ERROR, ph_device_image_create(hDevice, &imgInfo, &pOut->flatNormalImage));
+    PH_CHECK(PH_LOG_ERROR, ph_device_image_upload(hDevice, flatNormal, sizeof(flatNormal), &pOut->flatNormalImage));
 
     PhSamplerCreateInfo samplerInfo = {
         .magFilter        = VK_FILTER_LINEAR,
@@ -171,26 +188,35 @@ static PhStatus initMVP(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *me
     {
         PhMaterial *mat = &mesh->materials.data[i];
 
-        PhImage   *texImage;
-        PhSampler *texSampler;
-        if (mat->textures.len > 0)
-        {
-            uint32_t diffuseIdx = mat->textureHandles[aiTextureType_DIFFUSE];
-            texImage   = &mat->textures.data[diffuseIdx].image;
-            texSampler = &mat->textures.data[diffuseIdx].imageSampler;
-        }
-        else
-        {
-            texImage   = &pOut->fallbackImage;
-            texSampler = &pOut->fallbackSampler;
-        }
+        const unsigned textureTypes[MATERIAL_TEXTURE_COUNT] = {
+            [MATERIAL_TEXTURE_BASE_COLOR]         = aiTextureType_DIFFUSE,
+            [MATERIAL_TEXTURE_NORMAL]             = aiTextureType_NORMALS,
+            [MATERIAL_TEXTURE_METALLIC_ROUGHNESS] = aiTextureType_METALNESS,
+        };
+        PhImage *fallbacks[MATERIAL_TEXTURE_COUNT] = {
+            [MATERIAL_TEXTURE_BASE_COLOR]         = &pOut->whiteImage,
+            [MATERIAL_TEXTURE_NORMAL]             = &pOut->flatNormalImage,
+            [MATERIAL_TEXTURE_METALLIC_ROUGHNESS] = &pOut->whiteImage,
+        };
 
         MVPDescriptorCreateParams descriptorParams = {
-            .pipeline       = pipeline,
-            .uboPerFrame    = &pOut->perFrameMVPUBO,
-            .textureImage   = texImage,
-            .textureSampler = texSampler,
+            .pipeline    = pipeline,
+            .uboPerFrame = &pOut->perFrameMVPUBO,
         };
+        for (uint32_t t = 0; t < MATERIAL_TEXTURE_COUNT; t++)
+        {
+            uint32_t handle = mat->textureHandles[textureTypes[t]];
+            if (handle != PH_MATERIAL_NO_TEXTURE)
+            {
+                descriptorParams.textureImages[t]   = &mat->textures.data[handle].image;
+                descriptorParams.textureSamplers[t] = &mat->textures.data[handle].imageSampler;
+            }
+            else
+            {
+                descriptorParams.textureImages[t]   = fallbacks[t];
+                descriptorParams.textureSamplers[t] = &pOut->fallbackSampler;
+            }
+        }
         PH_CHECK(PH_LOG_ERROR,
             ph_device_per_frame_register(hDevice,
                 sizeof(PhDescriptorSet),
@@ -211,6 +237,10 @@ static PhStatus updateMVP(PhDeviceHandle hDevice, MVPData *pData, uint32_t frame
     PH_CHECK(PH_LOG_ERROR, ph_device_extent_get(hDevice, &screenDimensions));
 
     glm_mat4_identity(pData->mvp.model);
+
+    mat4 invView;
+    glm_mat4_inv(pData->mvp.view, invView);
+    glm_vec4_copy(invView[3], pData->mvp.cameraPosition);
 
     glm_perspective(glm_rad(90.0f), (float)screenDimensions.width / (float)screenDimensions.height, 0.1f, 1000.0f, pData->mvp.projection);
     pData->mvp.projection[1][1] *= -1.0f;
@@ -233,7 +263,7 @@ PhStatus renderTriangle(PhDeviceHandle device, PhPipeline *pipeline, PhMesh *mes
 
     PushData pushData = {
         .deviceUBOAddress = pUbo->ubo.deviceAddress,
-        .deviceVertexBufferAddress = mesh->gpuVertexBuffer.deviceAddress
+        .deviceVertexBufferAddress = mesh->gpuVertexBuffer.deviceAddress,
     };
 
     VkCommandBufferBeginInfo beginInfo = {
@@ -330,7 +360,6 @@ PhStatus renderTriangle(PhDeviceHandle device, PhPipeline *pipeline, PhMesh *mes
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(buffer, 0, 1, &mesh->gpuVertexBuffer.buffer, &offset);
     vkCmdBindIndexBuffer(buffer, mesh->gpuIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-    vkCmdPushConstants(buffer, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushData), &pushData);
 
     for (uint32_t s = 0; s < mesh->subMeshes.len; s++)
     {
@@ -340,6 +369,11 @@ PhStatus renderTriangle(PhDeviceHandle device, PhPipeline *pipeline, PhMesh *mes
         PhDescriptorSet *pSet;
         PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, mat->descriptorHandle, (void **)&pSet));
         vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 0, 1, pSet, 0, NULL);
+
+        glm_vec4_copy(mat->baseColorFactor, pushData.baseColorFactor);
+        pushData.metallicFactor  = mat->metallicFactor;
+        pushData.roughnessFactor = mat->roughnessFactor;
+        vkCmdPushConstants(buffer, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushData), &pushData);
         vkCmdDrawIndexed(buffer, sub->numIndices, 1, sub->indicesHandle, 0, 0);
     }
 
@@ -443,6 +477,7 @@ int main(void) {
         { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(PhVertex, position) },
         { 1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(PhVertex, normal)   },
         { 2, 0, VK_FORMAT_R32G32_SFLOAT,    offsetof(PhVertex, texCoord) },
+        { 3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(PhVertex, tangent) },
     };
 
     VkVertexInputBindingDescription vertexBinding = {
@@ -452,7 +487,7 @@ int main(void) {
     };
 
     pipelineOptions.inputStateInfo.pVertexAttributeDescriptions = vertexAttributes;
-    pipelineOptions.inputStateInfo.vertexAttributeDescriptionCount = 3;
+    pipelineOptions.inputStateInfo.vertexAttributeDescriptionCount = PH_NUM_ELEMS(vertexAttributes);
     pipelineOptions.inputStateInfo.pVertexBindingDescriptions = &vertexBinding;
     pipelineOptions.inputStateInfo.vertexBindingDescriptionCount = 1;
 
