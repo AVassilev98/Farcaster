@@ -63,17 +63,21 @@ typedef struct ScenePipelines {
     PhPipeline blend;           /* no culling, alpha blending, no depth writes */
     PhPipeline sky;             /* full-screen sky at the far plane */
     PhPipeline ssao;            /* depth -> ambient occlusion */
+    PhPipeline ssgi;            /* depth + direct light -> bounce light */
     PhPipeline composite;       /* direct + ambient * AO, tonemapped to the swapchain */
 } ScenePipelines;
 
 /* Per-frame render targets between the scene pass and the composite. */
 typedef struct FrameTargets {
     PhPerFrameResourceHandle direct;        /* HDR: sun, point lights, emission, sky */
-    PhPerFrameResourceHandle ambient;       /* HDR: ambient light, before AO */
+    PhPerFrameResourceHandle ambient;       /* HDR: response to ambient and bounce light */
     PhPerFrameResourceHandle ao;            /* ambient occlusion */
+    PhPerFrameResourceHandle gi;            /* HDR: bounce irradiance / pi */
     PhPerFrameResourceHandle ssaoSets;      /* descriptor sets, rewritten each frame */
+    PhPerFrameResourceHandle ssgiSets;
     PhPerFrameResourceHandle compositeSets;
     PhSampler                pointSampler;
+    PhSampler                linearSampler;  /* for upsampling lower-resolution targets */
 } FrameTargets;
 
 /* Direction towards the sun when the sky image has no visible sun (or doesn't load):
@@ -98,6 +102,21 @@ typedef struct ShadowPushData {
 #define SSAO_POWER      1.5f    /* contrast */
 #define AO_STRENGTH     1.0f    /* 0 disables AO, 1 applies it fully */
 
+/* Screen-space bounce light. */
+#define SSGI_DISTANCE   4.0f    /* metres a bounce ray travels */
+#define SSGI_THICKNESS  0.5f    /* metres a surface is assumed to extend behind its depth */
+#define SSGI_MAX_RADIANCE 1.0f  /* firefly clamp on what a single ray brings back */
+#define SSGI_DIVISOR    2       /* bounce light resolution: 1 full, 2 half */
+#define GI_STRENGTH     1.0f    /* 0 disables bounce light */
+
+typedef struct SsgiPushData {
+    uint64_t frameAddress;
+    float maxDistance;
+    float thickness;
+    float maxRadiance;
+    uint32_t _pad;
+} SsgiPushData;
+
 typedef struct SsaoPushData {
     uint64_t frameAddress;
     float radius;
@@ -109,7 +128,7 @@ typedef struct SsaoPushData {
 typedef struct CompositePushData {
     uint64_t frameAddress;
     float aoStrength;
-    uint32_t _pad;
+    float giStrength;
 } CompositePushData;
 
 /* Equirectangular sky; the HDRI_SKY marker in the glTF stands for this environment. */
@@ -169,19 +188,30 @@ typedef struct RenderTarget {
     PhImage           image;
     VkFormat          format;
     VkImageUsageFlags usage;
+    uint32_t          divisor;  /* 1: full resolution, 2: half, ... */
 } RenderTarget;
 
 typedef struct RenderTargetParams {
     PhExtent2D        extent;
     VkFormat          format;
     VkImageUsageFlags usage;
+    uint32_t          divisor;
 } RenderTargetParams;
+
+static VkExtent2D _scaled_extent(VkExtent2D extent, uint32_t divisor)
+{
+    return (VkExtent2D){
+        .width  = extent.width / divisor > 0 ? extent.width / divisor : 1,
+        .height = extent.height / divisor > 0 ? extent.height / divisor : 1,
+    };
+}
 
 static PhStatus _render_target_make(PhDeviceHandle hDevice, PhExtent2D extent, RenderTarget *pTarget)
 {
+    VkExtent2D scaled = _scaled_extent((VkExtent2D){ extent.width, extent.height }, pTarget->divisor);
     PhImageCreateInfo info = {
-        .width  = extent.width,
-        .height = extent.height,
+        .width  = scaled.width,
+        .height = scaled.height,
         .format = pTarget->format,
         .usage  = pTarget->usage,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
@@ -194,8 +224,9 @@ static PhStatus _render_target_create(PhDeviceHandle hDevice, void *userdata, ui
     (void)frameIndex;
     const RenderTargetParams *params  = (const RenderTargetParams *)userdata;
     RenderTarget             *pTarget = (RenderTarget *)out;
-    pTarget->format = params->format;
-    pTarget->usage  = params->usage;
+    pTarget->format  = params->format;
+    pTarget->usage   = params->usage;
+    pTarget->divisor = params->divisor;
     return _render_target_make(hDevice, params->extent, pTarget);
 }
 
@@ -212,12 +243,14 @@ static PhStatus _render_target_recreate(PhDeviceHandle hDevice, void *userdata, 
     return _render_target_make(hDevice, newExtent, pTarget);
 }
 
-static PhStatus _render_target_register(PhDeviceHandle hDevice, PhExtent2D extent, VkFormat format, PhPerFrameResourceHandle *pHandle)
+static PhStatus _render_target_register(PhDeviceHandle hDevice, PhExtent2D extent, VkFormat format, uint32_t divisor,
+                                        PhPerFrameResourceHandle *pHandle)
 {
     RenderTargetParams params = {
-        .extent = extent,
-        .format = format,
-        .usage  = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .extent  = extent,
+        .format  = format,
+        .usage   = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .divisor = divisor,
     };
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(RenderTarget),
         _render_target_create, _render_target_destroy, _render_target_recreate, pHandle));
@@ -240,13 +273,18 @@ static PhStatus initFrameTargets(PhDeviceHandle hDevice, ScenePipelines *pipelin
 {
     PhExtent2D extent;
     PH_CHECK(PH_LOG_ERROR, ph_device_extent_get(hDevice, &extent));
-    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, &pOut->direct));
-    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, &pOut->ambient));
-    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, AO_FORMAT, &pOut->ao));
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 1, &pOut->direct));
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 1, &pOut->ambient));
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, AO_FORMAT, 1, &pOut->ao));
+    /* Bounce light is soft and blurred anyway: half resolution, a quarter of the cost. */
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, SSGI_DIVISOR, &pOut->gi));
 
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(PhDescriptorSet),
         _frame_set_create, _frame_set_destroy, NULL, &pOut->ssaoSets));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->ssaoSets, &pipelines->ssao));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(PhDescriptorSet),
+        _frame_set_create, _frame_set_destroy, NULL, &pOut->ssgiSets));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->ssgiSets, &pipelines->ssgi));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(PhDescriptorSet),
         _frame_set_create, _frame_set_destroy, NULL, &pOut->compositeSets));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->compositeSets, &pipelines->composite));
@@ -258,7 +296,10 @@ static PhStatus initFrameTargets(PhDeviceHandle hDevice, ScenePipelines *pipelin
         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
     };
-    return ph_device_sampler_create(hDevice, &samplerInfo, &pOut->pointSampler);
+    PH_CHECK(PH_LOG_ERROR, ph_device_sampler_create(hDevice, &samplerInfo, &pOut->pointSampler));
+    samplerInfo.magFilter = VK_FILTER_LINEAR;
+    samplerInfo.minFilter = VK_FILTER_LINEAR;
+    return ph_device_sampler_create(hDevice, &samplerInfo, &pOut->linearSampler);
 }
 
 typedef struct MVP {
@@ -905,50 +946,59 @@ static void _set_viewport(VkCommandBuffer buffer, VkExtent2D extent)
     vkCmdSetScissor(buffer, 0, 1, &scissor);
 }
 
-/* Points this frame's SSAO and composite descriptor sets at this frame's targets. */
+/* Points this frame's SSAO, SSGI and composite descriptor sets at this frame's targets. */
 static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, PhImage *depthImage,
-                                 RenderTarget *direct, RenderTarget *ambient, RenderTarget *ao,
-                                 PhDescriptorSet *pSsaoSet, PhDescriptorSet *pCompositeSet)
+                                 RenderTarget *direct, RenderTarget *ambient, RenderTarget *ao, RenderTarget *gi,
+                                 PhDescriptorSet *pSsaoSet, PhDescriptorSet *pSsgiSet, PhDescriptorSet *pCompositeSet)
 {
     VkDescriptorImageInfo depthInfo = {
         .sampler = targets->pointSampler, .imageView = depthImage->defaultView,
         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
     };
-    VkDescriptorImageInfo compositeInfos[4] = {
-        { targets->pointSampler, direct->image.defaultView,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+    VkDescriptorImageInfo directInfo = {
+        targets->pointSampler, direct->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    VkDescriptorImageInfo compositeInfos[5] = {
+        directInfo,
         { targets->pointSampler, ambient->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { targets->pointSampler, ao->image.defaultView,      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         depthInfo,
+        { targets->linearSampler, gi->image.defaultView,     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
     };
-    PhDescriptorWrite writes[5] = {
+    PhDescriptorWrite writes[8] = {
         { .set = *pSsaoSet, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &depthInfo },
+        { .set = *pSsgiSet, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &depthInfo },
+        { .set = *pSsgiSet, .binding = 1, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &directInfo },
     };
-    for (uint32_t i = 0; i < 4; i++)
-        writes[1 + i] = (PhDescriptorWrite){
+    for (uint32_t i = 0; i < 5; i++)
+        writes[3 + i] = (PhDescriptorWrite){
             .set = *pCompositeSet, .binding = i, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .count = 1, .pImageInfo = &compositeInfos[i],
         };
     return ph_device_descriptor_sets_write(device, writes, PH_NUM_ELEMS(writes));
 }
 
-/* Frame: scene pass (opaque + sky into HDR direct/ambient targets), SSAO from depth,
- * composite (direct + ambient * AO, tonemapped) into the swapchain image, then the
- * blended surfaces on top. */
+/* Frame: scene pass (opaque + sky into HDR direct/ambient-response targets), SSAO and
+ * SSGI from depth (and direct light), composite (direct + response * (ambient * AO +
+ * bounce), tonemapped) into the swapchain image, then the blended surfaces on top. */
 PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameTargets *targets, PhMesh *mesh, PhImage *image, PhImage *depthImage, PhSemaphore *pWait, PhSemaphore *pSignal, MVPData *pMVP)
 {
     PhCommandBuffer buffer = { 0 };
     PhSemaphore finishedSemaphore = { 0 };
     PhUBO *pUbo = NULL;
-    RenderTarget *direct, *ambient, *ao;
-    PhDescriptorSet *pSsaoSet, *pCompositeSet;
+    RenderTarget *direct, *ambient, *ao, *gi;
+    PhDescriptorSet *pSsaoSet, *pSsgiSet, *pCompositeSet;
 
     PH_CHECK(PH_LOG_ERROR, ph_ubo_per_frame_get(device, &pMVP->perFrameMVPUBO, &pUbo));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->direct, (void **)&direct));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ambient, (void **)&ambient));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ao, (void **)&ao));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->gi, (void **)&gi));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ssaoSets, (void **)&pSsaoSet));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ssgiSets, (void **)&pSsgiSet));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->compositeSets, (void **)&pCompositeSet));
-    PH_CHECK(PH_LOG_ERROR, _post_sets_write(device, targets, depthImage, direct, ambient, ao, pSsaoSet, pCompositeSet));
+    PH_CHECK(PH_LOG_ERROR, _post_sets_write(device, targets, depthImage, direct, ambient, ao, gi,
+                                            pSsaoSet, pSsgiSet, pCompositeSet));
 
     PushData pushData = {
         .deviceUBOAddress = pUbo->ubo.deviceAddress,
@@ -1050,8 +1100,12 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     }
     vkCmdEndRendering(buffer);
 
-    /* ---- SSAO ---------------------------------------------------------------- */
+    /* ---- SSAO and SSGI ------------------------------------------------------- */
     VkImageMemoryBarrier ssaoBarriers[] = {
+        _image_barrier(direct->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        _image_barrier(gi->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
         _image_barrier(depthImage->image, VK_IMAGE_ASPECT_DEPTH_BIT,
                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
@@ -1060,7 +1114,7 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
     };
     vkCmdPipelineBarrier(buffer,
-        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         0, 0, NULL, 0, NULL, PH_NUM_ELEMS(ssaoBarriers), ssaoBarriers);
 
@@ -1086,9 +1140,28 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     vkCmdDraw(buffer, 3, 1, 0, 0);
     vkCmdEndRendering(buffer);
 
+    VkRenderingAttachmentInfo giAttachment = _color_attachment(&gi->image, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    VkExtent2D giExtent = _scaled_extent(extent, gi->divisor);
+    VkRenderingInfo ssgiInfo = ssaoInfo;
+    ssgiInfo.renderArea.extent = giExtent;
+    ssgiInfo.pColorAttachments = &giAttachment;
+    vkCmdBeginRendering(buffer, &ssgiInfo);
+    _set_viewport(buffer, giExtent);
+    SsgiPushData ssgiPush = {
+        .frameAddress = pUbo->ubo.deviceAddress,
+        .maxDistance  = SSGI_DISTANCE,
+        .thickness    = SSGI_THICKNESS,
+        .maxRadiance  = SSGI_MAX_RADIANCE,
+    };
+    vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->ssgi.pipeline);
+    vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->ssgi.layout, 0, 1, pSsgiSet, 0, NULL);
+    vkCmdPushConstants(buffer, pipelines->ssgi.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ssgiPush), &ssgiPush);
+    vkCmdDraw(buffer, 3, 1, 0, 0);
+    vkCmdEndRendering(buffer);
+
     /* ---- Composite, then blended surfaces ------------------------------------- */
     VkImageMemoryBarrier compositeBarriers[] = {
-        _image_barrier(direct->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+        _image_barrier(gi->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         _image_barrier(ambient->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
@@ -1122,7 +1195,11 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     vkCmdBeginRendering(buffer, &finalInfo);
     _set_viewport(buffer, extent);
 
-    CompositePushData compositePush = { .frameAddress = pUbo->ubo.deviceAddress, .aoStrength = AO_STRENGTH };
+    CompositePushData compositePush = {
+        .frameAddress = pUbo->ubo.deviceAddress,
+        .aoStrength   = AO_STRENGTH,
+        .giStrength   = GI_STRENGTH,
+    };
     vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->composite.pipeline);
     vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->composite.layout, 0, 1, pCompositeSet, 0, NULL);
     vkCmdPushConstants(buffer, pipelines->composite.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(compositePush), &compositePush);
@@ -1314,6 +1391,15 @@ int main(void) {
     ssaoOptions.colorAttachmentCount      = 1;
     ssaoOptions.pColorBlendAttachments    = &blendAttachment;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, ssaoOptions, &pipelines.ssao));
+
+    /* SSGI: full-screen, writes the HDR bounce target, no depth attachment. */
+    PhShaderModule ssgiShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/ssgi.spv", &ssgiShader));
+    VkFormat giFormat = HDR_FORMAT;
+    PhGraphicsPipelineOptions ssgiOptions = ssaoOptions;
+    ssgiOptions.pShaders                = &ssgiShader;
+    ssgiOptions.pColorAttachmentFormats = &giFormat;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, ssgiOptions, &pipelines.ssgi));
 
     /* Composite: full-screen onto the swapchain. Shares its rendering pass with the
      * blended surfaces, so it declares the (read-only) depth attachment, untested. */

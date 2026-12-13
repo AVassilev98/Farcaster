@@ -129,7 +129,7 @@ float sunVisibility(Frame frame, float3 worldPosition, float3 geometricNormal, f
 struct SurfaceLight
 {
     float3 direct;  // sun, point lights and emission
-    float3 ambient; // the part ambient occlusion applies to
+    float3 ambient; // response to ambient and bounce light (roughly albedo); lit in composite
     float opacity;
 };
 
@@ -202,7 +202,7 @@ SurfaceLight shadeSurface(VertexOutput input, bool isFrontFace)
     // Constant ambient until there is image-based lighting
     float3 ambientDiffuse = baseColor.rgb * (1.0 - metallic);
     float3 ambientSpecular = f0 * (1.0 - roughness * 0.5);
-    result.ambient = (ambientDiffuse + ambientSpecular) * frame.ambientColor.rgb;
+    result.ambient = ambientDiffuse + ambientSpecular;
     result.direct = color + pushData.emissive.rgb;
     return result;
 }

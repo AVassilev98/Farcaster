@@ -1,5 +1,6 @@
-// Opaque and alpha-masked surfaces. Direct and ambient light go to separate HDR
-// targets so the composite pass can apply ambient occlusion to the ambient part only.
+// Opaque and alpha-masked surfaces. Direct light and the ambient response go to
+// separate HDR targets; the composite lights the latter with AO-scaled ambient light
+// and screen-space bounce light.
 #include "shading.slang"
 
 struct SceneOutput

@@ -1,17 +1,18 @@
-// Combines the scene targets: direct + ambient * blurred AO, then tonemaps to the screen.
-#include "common.slang"
+// Combines the scene targets and tonemaps to the screen:
+// direct + response * (ambient light * AO + bounce light), with AO and bounce blurred.
+#include "screenspace.slang"
 
 struct CompositePushData
 {
     Frame *pFrame;
     float aoStrength; // 0: no AO, 1: full
-    uint _pad;
+    float giStrength; // scale of the bounce light
 };
 
 [[vk::push_constant]]
 CompositePushData pushData;
 
-// All nearest filtering
+// Nearest filtering unless noted
 [[vk::binding(0, 0)]]
 Sampler2D directTexture;
 [[vk::binding(1, 0)]]
@@ -20,21 +21,13 @@ Sampler2D ambientTexture;
 Sampler2D aoTexture;
 [[vk::binding(3, 0)]]
 Sampler2D depthTexture;
-
-struct VertexOutput
-{
-    float4 sv_position : SV_Position;
-    float2 uv : TEXCOORD;
-};
+[[vk::binding(4, 0)]]
+Sampler2D giTexture; // lower resolution, bilinear filtering
 
 [shader("vertex")]
-VertexOutput vertMain(uint vertexID: SV_VertexID)
+FullscreenOutput vertMain(uint vertexID: SV_VertexID)
 {
-    float2 ndc = fullscreenNdc(vertexID);
-    VertexOutput output;
-    output.sv_position = float4(ndc, 0.0, 1.0);
-    output.uv = ndc * 0.5 + 0.5;
-    return output;
+    return fullscreenVertex(vertexID);
 }
 
 float viewDepth(Frame frame, float2 uv)
@@ -45,32 +38,41 @@ float viewDepth(Frame frame, float2 uv)
 }
 
 [shader("fragment")]
-float4 fragMain(VertexOutput input)
+float4 fragMain(FullscreenOutput input)
     : SV_Target
 {
     Frame frame = *pushData.pFrame;
     float3 direct = directTexture.SampleLevel(input.uv, 0.0).rgb;
-    float3 ambient = ambientTexture.SampleLevel(input.uv, 0.0).rgb;
+    float3 response = ambientTexture.SampleLevel(input.uv, 0.0).rgb;
 
-    // 5x5 blur of the noisy AO, weighted down across depth discontinuities
+    // 5x5 blurs of the noisy AO and bounce light, weighted down across depth
+    // discontinuities. Bounce light is noisier, so its taps are two pixels apart.
     uint width, height;
     aoTexture.GetDimensions(width, height);
     float2 texel = 1.0 / float2(width, height);
     float centerZ = viewDepth(frame, input.uv);
-    float sum = 0.0;
-    float weightSum = 0.0;
+    float aoSum = 0.0;
+    float aoWeightSum = 0.0;
+    float3 giSum = float3(0.0);
+    float giWeightSum = 0.0;
     for (int y = -2; y <= 2; y++)
     {
         for (int x = -2; x <= 2; x++)
         {
             float2 uv = input.uv + float2(x, y) * texel;
-            float z = viewDepth(frame, uv);
-            float w = 1.0 / (1.0 + 40.0 * abs(z - centerZ) / max(abs(centerZ), 0.1));
-            sum += aoTexture.SampleLevel(uv, 0.0).r * w;
-            weightSum += w;
+            float w = 1.0 / (1.0 + 40.0 * abs(viewDepth(frame, uv) - centerZ) / max(abs(centerZ), 0.1));
+            aoSum += aoTexture.SampleLevel(uv, 0.0).r * w;
+            aoWeightSum += w;
+
+            float2 giUv = input.uv + float2(x, y) * texel * 2.0;
+            float giW = 1.0 / (1.0 + 40.0 * abs(viewDepth(frame, giUv) - centerZ) / max(abs(centerZ), 0.1));
+            giSum += giTexture.SampleLevel(giUv, 0.0).rgb * giW;
+            giWeightSum += giW;
         }
     }
-    float ao = lerp(1.0, sum / weightSum, pushData.aoStrength);
+    float ao = lerp(1.0, aoSum / aoWeightSum, pushData.aoStrength);
+    float3 bounce = giSum / giWeightSum * pushData.giStrength;
 
-    return float4(tonemapACES(direct + ambient * ao), 1.0);
+    float3 color = direct + response * (frame.ambientColor.rgb * ao + bounce);
+    return float4(tonemapACES(color), 1.0);
 }
