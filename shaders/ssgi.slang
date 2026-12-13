@@ -22,7 +22,8 @@ Sampler2D depthTexture;
 [[vk::binding(1, 0)]]
 Sampler2D directTexture;
 
-static const uint RAY_COUNT = 8;
+// Few rays: the noise changes every frame and TAA averages it over many frames.
+static const uint RAY_COUNT = 3;
 static const uint STEP_COUNT = 12;
 
 [shader("vertex")]

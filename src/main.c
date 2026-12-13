@@ -83,7 +83,7 @@ typedef struct ScenePipelines {
  * physical 1, which would need much denser (and darker) air for the same beams. */
 #define VOLUMETRIC_SUN_INTENSITY 3.0f
 #define VOLUMETRIC_MAX_DISTANCE 80.0f   /* metres marched where a ray hits the sky */
-#define VOLUMETRIC_STEPS        32
+#define VOLUMETRIC_STEPS        16      /* few: the offsets change every frame and TAA averages them */
 #define VOLUMETRIC_DIVISOR      2       /* 1 full resolution, 2 half */
 
 typedef struct VolumetricPushData {

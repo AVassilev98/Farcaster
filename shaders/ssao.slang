@@ -17,7 +17,8 @@ SsaoPushData pushData;
 [[vk::binding(0, 0)]]
 Sampler2D depthTexture; // nearest filtering
 
-static const uint SAMPLE_COUNT = 16;
+// Few samples: the noise changes every frame and TAA averages it over many frames.
+static const uint SAMPLE_COUNT = 8;
 
 [shader("vertex")]
 FullscreenOutput vertMain(uint vertexID: SV_VertexID)

@@ -48,8 +48,9 @@ float4 fragMain(FullscreenOutput input)
     float3 direct = directTexture.SampleLevel(input.uv, 0.0).rgb;
     float3 response = ambientTexture.SampleLevel(input.uv, 0.0).rgb;
 
-    // 5x5 blurs of the noisy AO and bounce light, weighted down across depth
-    // discontinuities. Bounce light is noisier, so its taps are two pixels apart.
+    // 3x3 blurs of the noisy AO and bounce light, weighted down across depth
+    // discontinuities; TAA does most of the denoising over time. Bounce light is
+    // noisier and at lower resolution, so its taps are two pixels apart.
     uint width, height;
     aoTexture.GetDimensions(width, height);
     float2 texel = 1.0 / float2(width, height);
@@ -58,9 +59,9 @@ float4 fragMain(FullscreenOutput input)
     float aoWeightSum = 0.0;
     float3 giSum = float3(0.0);
     float giWeightSum = 0.0;
-    for (int y = -2; y <= 2; y++)
+    for (int y = -1; y <= 1; y++)
     {
-        for (int x = -2; x <= 2; x++)
+        for (int x = -1; x <= 1; x++)
         {
             float2 uv = input.uv + float2(x, y) * texel;
             float w = 1.0 / (1.0 + 40.0 * abs(viewDepth(frame, uv) - centerZ) / max(abs(centerZ), 0.1));
