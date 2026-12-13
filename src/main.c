@@ -29,7 +29,29 @@ typedef struct PushData {
     float roughnessFactor;
     float alphaCutoff;
     uint32_t alphaMode;
+    vec4 emissive;
+    uint64_t lightsAddress;
+    uint32_t lightCount;
+    uint32_t _pad;
 } PushData;
+
+/* Lantern point lights: the scene's lamp_light_* lights (its other point light,
+ * HDRI_SKY, marks the sky environment rather than a lamp). The file's intensities
+ * are zero, so colour and brightness are set here. */
+#define LANTERN_LIGHT_PREFIX "lamp_light"
+#define LANTERN_COLOR        { 1.0f, 0.45f, 0.12f }
+#define LANTERN_INTENSITY    3.0f   /* radiance at 1 m */
+#define LANTERN_RADIUS       8.0f   /* metres; light fades to zero here */
+/* Glow of the lantern bulbs and glass, as multiples of LANTERN_COLOR. */
+#define LANTERN_BULB_GLOW    8.0f
+#define LANTERN_GLASS_GLOW   0.6f
+
+typedef struct GpuPointLight {
+    float position[3];
+    float radius;
+    float color[3];
+    float _pad;
+} GpuPointLight;
 
 /* Variants of the scene pipeline; they share one shader and pipeline layout. */
 typedef struct ScenePipelines {
@@ -119,6 +141,8 @@ typedef struct MVPData {
     PhSampler fallbackSampler;
     PhImage shadowImage;
     PhSampler shadowSampler;
+    PhBuffer lightBuffer;
+    uint32_t lightCount;
 } MVPData;
 
 static PhStatus _mvp_descriptor_create(PhDeviceHandle hDevice, void *userdata, uint32_t frameIndex, void *out)
@@ -258,6 +282,55 @@ static PhStatus initMVP(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *me
     }
 
     return PH_SUCCESS;
+}
+
+static PhStatus createLanternLights(PhDeviceHandle hDevice, PhMesh *mesh, MVPData *pOut)
+{
+    GpuPointLight *lights = calloc(mesh->lights.len ? mesh->lights.len : 1, sizeof(GpuPointLight));
+    PH_CHECK_OR_RETURN(PH_LOG_ERROR, lights != NULL, PH_ERR_OUT_OF_MEMORY);
+
+    const float color[3] = LANTERN_COLOR;
+    uint32_t    count    = 0;
+    for (uint32_t i = 0; i < mesh->lights.len; i++)
+    {
+        PhLight *src = &mesh->lights.data[i];
+        if (src->type != PH_LIGHT_TYPE_POINT || !src->name ||
+            strncmp(src->name, LANTERN_LIGHT_PREFIX, strlen(LANTERN_LIGHT_PREFIX)) != 0)
+            continue;
+        GpuPointLight *dst = &lights[count++];
+        for (int c = 0; c < 3; c++)
+        {
+            dst->position[c] = src->position[c];
+            dst->color[c]    = color[c] * LANTERN_INTENSITY;
+        }
+        dst->radius = LANTERN_RADIUS;
+    }
+    PH_LOG_INFO("Lantern lights: %u of the scene's %zu lights", count, (size_t)mesh->lights.len);
+
+    pOut->lightCount = count;
+    if (count > 0)
+    {
+        uint32_t size = count * (uint32_t)sizeof(GpuPointLight);
+        PH_CHECK(PH_LOG_ERROR,
+            ph_device_buffer_create(hDevice, PH_QUEUE_TYPE_GRAPHICS_BIT | PH_QUEUE_TYPE_TRANSFER_BIT, size,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                VK_SHARING_MODE_EXCLUSIVE, &pOut->lightBuffer, 0));
+        PH_CHECK(PH_LOG_ERROR, ph_device_buffer_upload(hDevice, lights, size, pOut->lightBuffer));
+    }
+    free(lights);
+    return PH_SUCCESS;
+}
+
+/* Scene-specific glow for the lantern bulbs and glass, which have no emissive data. */
+static void _material_emissive(const PhMaterial *mat, vec4 out)
+{
+    const float color[3] = LANTERN_COLOR;
+    float       glow     = 0.0f;
+    if (mat->name && strcmp(mat->name, "light_bulb") == 0)
+        glow = LANTERN_BULB_GLOW;
+    else if (mat->name && strcmp(mat->name, "lamp_glass_01") == 0)
+        glow = LANTERN_GLASS_GLOW;
+    glm_vec4_copy((vec4){ color[0] * glow, color[1] * glow, color[2] * glow, 0.0f }, out);
 }
 
 /* Orthographic sun camera covering the whole mesh. */
@@ -455,6 +528,7 @@ static PhStatus _draw_submesh(PhDeviceHandle device, VkCommandBuffer buffer, PhP
     pPushData->roughnessFactor = mat->roughnessFactor;
     pPushData->alphaCutoff     = mat->alphaCutoff;
     pPushData->alphaMode       = (uint32_t)mat->alphaMode;
+    _material_emissive(mat, pPushData->emissive);
     vkCmdPushConstants(buffer, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushData), pPushData);
     vkCmdDrawIndexed(buffer, sub->numIndices, 1, sub->indicesHandle, 0, 0);
     return PH_SUCCESS;
@@ -484,6 +558,8 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, PhMesh
     PushData pushData = {
         .deviceUBOAddress = pUbo->ubo.deviceAddress,
         .deviceVertexBufferAddress = mesh->gpuVertexBuffer.deviceAddress,
+        .lightsAddress = pMVP->lightCount ? pMVP->lightBuffer.deviceAddress : 0,
+        .lightCount = pMVP->lightCount,
     };
 
     VkCommandBufferBeginInfo beginInfo = {
@@ -776,6 +852,8 @@ int main(void) {
     shadowOptions.pShaders                                = &shadowShader;
     shadowOptions.shaderCount                             = 1;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, shadowOptions, &shadowPipeline));
+    PH_CHECK(PH_LOG_ERROR, createLanternLights(chosenDevice, &mesh, &mvp));
+    /* Also waits for the light buffer upload. */
     PH_CHECK(PH_LOG_ERROR, renderShadowMap(chosenDevice, &shadowPipeline, &mesh, &mvp));
 
     PH_CHECK(PH_LOG_ERROR, initMVP(chosenDevice, &pipelines.opaque, &mesh, &mvp));

@@ -1,5 +1,13 @@
 #include "common.slang"
 
+struct PointLight
+{
+    float3 position;
+    float radius;   // light falls to zero here
+    float3 color;   // radiant intensity, includes brightness
+    float _pad;
+};
+
 struct Frame
 {
     float4x4 model;
@@ -21,6 +29,12 @@ struct PushData
     float roughnessFactor;
     float alphaCutoff;
     uint alphaMode;
+    float4 emissive; // rgb: emitted radiance
+    // Here rather than in Frame: MoltenVK can't translate a by-value copy of a struct
+    // holding a buffer pointer.
+    PointLight *pLights;
+    uint lightCount;
+    uint _pad2;
 };
 
 static const uint ALPHA_MODE_OPAQUE = 0;
@@ -88,6 +102,21 @@ float visibilitySmithGGX(float NdotL, float NdotV, float alpha)
 float3 fresnelSchlick(float VdotH, float3 f0)
 {
     return f0 + (1.0 - f0) * pow(1.0 - VdotH, 5.0);
+}
+
+// Cook-Torrance GGX specular + Lambert diffuse, times NdotL, for one light direction
+float3 shadeLight(float3 N, float3 V, float3 L, float3 baseColor, float metallic, float alpha, float3 f0)
+{
+    float3 H = normalize(V + L);
+    float NdotL = saturate(dot(N, L));
+    float NdotV = max(dot(N, V), 1e-4);
+    float NdotH = saturate(dot(N, H));
+    float VdotH = saturate(dot(V, H));
+
+    float3 F = fresnelSchlick(VdotH, f0);
+    float3 specular = F * distributionGGX(NdotH, alpha) * visibilitySmithGGX(NdotL, NdotV, alpha);
+    float3 diffuse = (1.0 - F) * (1.0 - metallic) * baseColor / PI;
+    return (diffuse + specular) * NdotL;
 }
 
 // Fraction of sunlight reaching a point: 3x3 PCF over hardware-filtered depth compares
@@ -159,26 +188,34 @@ float4 fragMain(VertexOutput input, bool isFrontFace: SV_IsFrontFace)
 
     float3 V = normalize(frame.cameraPosition.xyz - input.worldPosition);
 
-    float3 L = normalize(frame.sunDirection.xyz);
-    float3 H = normalize(V + L);
-    float NdotL = saturate(dot(N, L));
-    float NdotV = max(dot(N, V), 1e-4);
-    float NdotH = saturate(dot(N, H));
-    float VdotH = saturate(dot(V, H));
-
     float alpha = roughness * roughness;
     float3 f0 = lerp(float3(0.04), baseColor.rgb, metallic);
-    float3 F = fresnelSchlick(VdotH, f0);
-    float3 specular = F * distributionGGX(NdotH, alpha) * visibilitySmithGGX(NdotL, NdotV, alpha);
-    float3 diffuse = (1.0 - F) * (1.0 - metallic) * baseColor.rgb / PI;
 
+    // Sun
+    float3 L = normalize(frame.sunDirection.xyz);
+    float NdotL = saturate(dot(N, L));
     float shadow = NdotL > 0.0 ? sunVisibility(frame, input.worldPosition, geometricNormal, NdotL) : 0.0;
-    float3 color = (diffuse + specular) * frame.sunColor.rgb * NdotL * shadow;
+    float3 color = shadeLight(N, V, L, baseColor.rgb, metallic, alpha, f0) * frame.sunColor.rgb * shadow;
+
+    // Point lights: inverse-square falloff, windowed to reach zero at the light's radius
+    for (uint i = 0; i < pushData.lightCount; i++)
+    {
+        PointLight light = pushData.pLights[i];
+        float3 toLight = light.position - input.worldPosition;
+        float distSq = dot(toLight, toLight);
+        float window = saturate(1.0 - pow(distSq / (light.radius * light.radius), 2.0));
+        if (window <= 0.0)
+            continue;
+        float3 Lp = toLight * rsqrt(distSq);
+        float3 radiance = light.color * (window * window / max(distSq, 0.01));
+        color += shadeLight(N, V, Lp, baseColor.rgb, metallic, alpha, f0) * radiance;
+    }
 
     // Constant ambient until there is image-based lighting
     float3 ambientDiffuse = baseColor.rgb * (1.0 - metallic);
     float3 ambientSpecular = f0 * (1.0 - roughness * 0.5);
     color += (ambientDiffuse + ambientSpecular) * frame.sunColor.w;
+    color += pushData.emissive.rgb;
 
     return float4(tonemapACES(color), opacity);
 }
