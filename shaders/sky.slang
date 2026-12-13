@@ -51,7 +51,7 @@ SkyOutput fragMain(VertexOutput input)
     // Explicit LOD: the wrap-around seam in u would otherwise pick a tiny mip
     float3 radiance = skyTexture.SampleLevel(float2(u, v), 0.0).rgb * pushData.intensity;
     SkyOutput output;
-    output.direct = float4(radiance, 1.0);
+    output.direct = float4(radiance, 0.0); // alpha: no sunlight to shadow
     output.ambient = float4(0.0, 0.0, 0.0, 1.0);
     output.reflection = float4(0.0, 0.0, 0.0, 1.0); // reflects nothing
     return output;

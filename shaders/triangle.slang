@@ -1,4 +1,4 @@
-// Opaque and alpha-masked surfaces. Direct light, the ambient
+// Opaque and alpha-masked surfaces. Direct light (alpha: its sunlit share), the ambient
 // response and the reflectance (alpha: roughness) go to separate HDR targets; the composite lights the latter with AO-scaled ambient light
 // and screen-space bounce light.
 #include "shading.slang"
@@ -15,7 +15,7 @@ SceneOutput fragMain(VertexOutput input, bool isFrontFace: SV_IsFrontFace)
 {
     SurfaceLight light = shadeSurface(input, isFrontFace);
     SceneOutput output;
-    output.direct = float4(light.direct, 1.0);
+    output.direct = float4(light.direct, light.sunFraction);
     output.ambient = float4(light.ambient, 1.0);
     output.reflection = float4(light.specularWeight, light.roughness);
     return output;

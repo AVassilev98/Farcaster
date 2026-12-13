@@ -1,5 +1,5 @@
 // Combines the scene targets into the HDR colour target:
-// direct + response * (ambient light * AO + bounce light)
+// direct (contact-shadowed) + response * (ambient light * AO + bounce light)
 // + reflectance * reflected light * AO, with AO and bounce blurred.
 #include "screenspace.slang"
 
@@ -47,7 +47,8 @@ float4 fragMain(FullscreenOutput input)
     : SV_Target
 {
     Frame frame = *pushData.pFrame;
-    float3 direct = directTexture.SampleLevel(input.uv, 0.0).rgb;
+    float4 directSample = directTexture.SampleLevel(input.uv, 0.0);
+    float3 direct = directSample.rgb;
     float3 response = ambientTexture.SampleLevel(input.uv, 0.0).rgb;
 
     // 3x3 blurs of the noisy AO and bounce light, weighted down across depth
@@ -57,7 +58,7 @@ float4 fragMain(FullscreenOutput input)
     aoTexture.GetDimensions(width, height);
     float2 texel = 1.0 / float2(width, height);
     float centerZ = viewDepth(frame, input.uv);
-    float aoSum = 0.0;
+    float2 aoSum = float2(0.0);
     float aoWeightSum = 0.0;
     float3 giSum = float3(0.0);
     float giWeightSum = 0.0;
@@ -67,7 +68,7 @@ float4 fragMain(FullscreenOutput input)
         {
             float2 uv = input.uv + float2(x, y) * texel;
             float w = 1.0 / (1.0 + 40.0 * abs(viewDepth(frame, uv) - centerZ) / max(abs(centerZ), 0.1));
-            aoSum += aoTexture.SampleLevel(uv, 0.0).r * w;
+            aoSum += aoTexture.SampleLevel(uv, 0.0).rg * w;
             aoWeightSum += w;
 
             float2 giUv = input.uv + float2(x, y) * texel * 2.0;
@@ -76,7 +77,10 @@ float4 fragMain(FullscreenOutput input)
             giWeightSum += giW;
         }
     }
-    float ao = lerp(1.0, aoSum / aoWeightSum, pushData.aoStrength);
+    float2 occlusion = aoSum / aoWeightSum;
+    float ao = lerp(1.0, occlusion.x, pushData.aoStrength);
+    // Contact shadows darken only the sunlit share of the direct light.
+    direct *= 1.0 - directSample.a * (1.0 - occlusion.y);
     float3 bounce = giSum / giWeightSum * pushData.giStrength;
 
     // Reflections are occluded like ambient light: a crude but cheap specular occlusion.

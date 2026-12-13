@@ -22,7 +22,7 @@
 
 #define DEPTH_FORMAT VK_FORMAT_D32_SFLOAT
 #define HDR_FORMAT   VK_FORMAT_R16G16B16A16_SFLOAT
-#define AO_FORMAT    VK_FORMAT_R8_UNORM
+#define AO_FORMAT    VK_FORMAT_R8G8_UNORM  /* r: ambient occlusion, g: contact shadow */
 #define SHADOW_FORMAT VK_FORMAT_D32_SFLOAT
 #define SHADOW_MAP_SIZE 4096
 
@@ -217,6 +217,9 @@ typedef struct ShadowPushData {
 #define SSAO_BIAS       0.02f   /* metres; avoids self-occlusion on flat surfaces */
 #define SSAO_POWER      1.5f    /* contrast */
 #define AO_STRENGTH     1.0f    /* 0 disables AO, 1 applies it fully */
+/* Contact shadows: a short screen-space ray towards the sun, for shadows smaller than
+ * the shadow map's texels (where objects meet the ground, small details). */
+#define CONTACT_SHADOW_LENGTH 0.3f  /* metres; 0 disables them */
 
 /* Screen-space bounce light. */
 #define SSGI_DISTANCE   4.0f    /* metres a bounce ray travels */
@@ -249,7 +252,7 @@ typedef struct SsaoPushData {
     float radius;
     float bias;
     float power;
-    uint32_t _pad;
+    float contactLength;
 } SsaoPushData;
 
 typedef struct CompositePushData {
@@ -2015,6 +2018,7 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
         .radius       = SSAO_RADIUS,
         .bias         = SSAO_BIAS,
         .power        = SSAO_POWER,
+        .contactLength = CONTACT_SHADOW_LENGTH,
     };
     vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->ssao.pipeline);
     vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->ssao.layout, 0, 1, pSsaoSet, 0, NULL);

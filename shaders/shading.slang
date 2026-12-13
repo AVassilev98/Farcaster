@@ -159,6 +159,7 @@ struct SurfaceLight
     float3 reflection; // sky reflection (the forward pass uses it; opaque surfaces get theirs from SSR)
     float3 specularWeight; // share of incoming reflected light returned, including horizon fade
     float roughness;
+    float sunFraction; // share of `direct` that is sunlight, for contact shadows
     float opacity;
 };
 
@@ -212,7 +213,8 @@ SurfaceLight shadeSurface(VertexOutput input, bool isFrontFace)
     float shadow = NdotL > 0.0 ? sunVisibility(frame, input.worldPosition, geometricNormal, NdotL) : 0.0;
     SurfaceLight result;
     result.opacity = opacity;
-    float3 color = shadeLight(N, V, L, baseColor.rgb, metallic, alpha, f0) * frame.sunColor.rgb * shadow;
+    float3 sun = shadeLight(N, V, L, baseColor.rgb, metallic, alpha, f0) * frame.sunColor.rgb * shadow;
+    float3 color = sun;
 
     // Point lights: inverse-square falloff, windowed to reach zero at the light's radius
     for (uint i = 0; i < pushData.lightCount; i++)
@@ -240,5 +242,7 @@ SurfaceLight shadeSurface(VertexOutput input, bool isFrontFace)
     result.roughness = roughness;
     result.reflection = sampleReflection(R, roughness) * result.specularWeight * frame.ambientColor.w;
     result.direct = color + pushData.emissive.rgb;
+    float directLuminance = dot(result.direct, float3(0.2126, 0.7152, 0.0722));
+    result.sunFraction = directLuminance > 0.0 ? saturate(dot(sun, float3(0.2126, 0.7152, 0.0722)) / directLuminance) : 0.0;
     return result;
 }
