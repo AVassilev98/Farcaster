@@ -1,3 +1,5 @@
+#include "common.slang"
+
 struct Frame
 {
     float4x4 model;
@@ -6,14 +8,8 @@ struct Frame
     float4 cameraPosition;
     float4 sunDirection; // xyz: direction towards the sun
     float4 sunColor;     // rgb: radiance, w: ambient intensity
-};
-
-struct Vertex
-{
-    float3 position;
-    float3 normal;
-    float2 texCoord;
-    float4 tangent;
+    float4x4 lightViewProj;
+    float4 shadowParams; // x: shadow map texel size in world units, y: 1 / shadow map resolution
 };
 
 struct PushData
@@ -35,6 +31,8 @@ Sampler2D baseColorTexture;
 Sampler2D normalTexture;
 [[vk::binding(2, 0)]]
 Sampler2D metallicRoughnessTexture;
+[[vk::binding(3, 0)]]
+Sampler2DShadow shadowMap;
 
 struct VertexOutput
 {
@@ -87,9 +85,30 @@ float3 fresnelSchlick(float VdotH, float3 f0)
     return f0 + (1.0 - f0) * pow(1.0 - VdotH, 5.0);
 }
 
-// Narkowicz's ACES fit; input is linear HDR, output linear [0, 1]
+// Fraction of sunlight reaching a point: 3x3 PCF over hardware-filtered depth compares
+float sunVisibility(Frame frame, float3 worldPosition, float3 geometricNormal, float NdotL)
+{
+    // Push the lookup off the surface, further at grazing angles, to avoid shadow acne
+    float offset = frame.shadowParams.x * (1.5 + 2.0 * (1.0 - NdotL));
+    float4 ls = mul(frame.lightViewProj, float4(worldPosition + geometricNormal * offset, 1.0));
+    float3 ndc = ls.xyz / ls.w;
+    float2 uv = ndc.xy * 0.5 + 0.5;
+    if (any(uv < 0.0) || any(uv > 1.0) || ndc.z > 1.0)
+        return 1.0;
+
+    float texel = frame.shadowParams.y;
+    float sum = 0.0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++)
+            sum += shadowMap.SampleCmpLevelZero(uv + float2(x, y) * texel, ndc.z);
+    return sum / 9.0;
+}
+
+// Narkowicz's ACES fit; input is linear HDR, output linear [0, 1].
+// The fit expects its input pre-scaled by 0.6.
 float3 tonemapACES(float3 x)
 {
+    x *= 0.6;
     return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
 }
 
@@ -130,7 +149,8 @@ float4 fragMain(VertexOutput input)
     float3 specular = F * distributionGGX(NdotH, alpha) * visibilitySmithGGX(NdotL, NdotV, alpha);
     float3 diffuse = (1.0 - F) * (1.0 - metallic) * baseColor.rgb / PI;
 
-    float3 color = (diffuse + specular) * frame.sunColor.rgb * NdotL;
+    float shadow = NdotL > 0.0 ? sunVisibility(frame, input.worldPosition, normalize(input.normal), NdotL) : 0.0;
+    float3 color = (diffuse + specular) * frame.sunColor.rgb * NdotL * shadow;
 
     // Constant ambient until there is image-based lighting
     float3 ambientDiffuse = baseColor.rgb * (1.0 - metallic);

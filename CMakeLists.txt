@@ -57,6 +57,10 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 
 set(SHADER_SOURCES
     shaders/triangle.slang
+    shaders/shadow.slang
+)
+set(SHADER_INCLUDES
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/common.slang
 )
 
 set(SHADER_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/shaders)
@@ -71,7 +75,7 @@ foreach(SHADER ${SHADER_SOURCES})
     add_custom_command(
         OUTPUT  ${OUTPUT_FILE}
         COMMAND ${SLANGC} ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER} -o ${OUTPUT_FILE} -target spirv -fvk-use-scalar-layout
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER} ${SHADER_INCLUDES}
         COMMENT "Compiling ${SHADER}"
     )
 

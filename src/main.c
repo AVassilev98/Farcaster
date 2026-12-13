@@ -1,5 +1,6 @@
 
 #include "cglm/types.h"
+#include "cglm/clipspace/ortho_rh_zo.h"
 #include "photon/photon_device.h"
 #include "photon/photon_log.h"
 #include "photon/photon_mesh.h"
@@ -13,8 +14,12 @@
 #include "photon/photon.h"
 
 #include "stdio.h"
+#include <float.h>
+#include <math.h>
 
 #define DEPTH_FORMAT VK_FORMAT_D32_SFLOAT
+#define SHADOW_FORMAT VK_FORMAT_D32_SFLOAT
+#define SHADOW_MAP_SIZE 4096
 
 typedef struct PushData {
     uint64_t deviceVertexBufferAddress;
@@ -25,10 +30,17 @@ typedef struct PushData {
     float _pad[2];
 } PushData;
 
-/* Direction towards the sun, from the SUN node in NewSponza_Main_glTF_003.gltf. */
-#define SUN_DIRECTION   { -0.5506f, 0.8281f, -0.1053f, 0.0f }
+/* Direction towards the sun: the azimuth of the SUN node in NewSponza_Main_glTF_003.gltf,
+ * raised to 75 degrees above the horizon. */
+#define SUN_DIRECTION   { -0.2540f, 0.9659f, -0.0486f, 0.0f }
+typedef struct ShadowPushData {
+    mat4 lightViewProj;
+    uint64_t deviceVertexBufferAddress;
+    uint64_t _pad;
+} ShadowPushData;
+
 /* rgb: sun radiance, w: constant ambient intensity. */
-#define SUN_COLOR       { 4.0f, 3.8f, 3.5f, 0.08f }
+#define SUN_COLOR       { 4.5f, 4.3f, 3.9f, 0.12f }
 
 static PhStatus _depth_image_create(PhDeviceHandle hDevice, void *userdata, uint32_t frameIndex, void *out)
 {
@@ -75,15 +87,20 @@ typedef struct MVP {
     vec4 cameraPosition;
     vec4 sunDirection;
     vec4 sunColor;
+    mat4 lightViewProj;
+    vec4 shadowParams;
 } MVP;
 
+/* Descriptor bindings: the material's textures, then the shadow map. */
 enum { MATERIAL_TEXTURE_BASE_COLOR, MATERIAL_TEXTURE_NORMAL, MATERIAL_TEXTURE_METALLIC_ROUGHNESS, MATERIAL_TEXTURE_COUNT };
+#define SHADOW_MAP_BINDING MATERIAL_TEXTURE_COUNT
+#define DESCRIPTOR_IMAGE_COUNT (MATERIAL_TEXTURE_COUNT + 1)
 
 typedef struct MVPDescriptorCreateParams {
     PhPipeline *pipeline;
     PhUBOPerFrame *uboPerFrame;
-    PhImage *textureImages[MATERIAL_TEXTURE_COUNT];
-    PhSampler *textureSamplers[MATERIAL_TEXTURE_COUNT];
+    PhImage *textureImages[DESCRIPTOR_IMAGE_COUNT];
+    PhSampler *textureSamplers[DESCRIPTOR_IMAGE_COUNT];
 } MVPDescriptorCreateParams;
 
 typedef struct MVPData {
@@ -92,6 +109,8 @@ typedef struct MVPData {
     PhImage whiteImage;
     PhImage flatNormalImage;
     PhSampler fallbackSampler;
+    PhImage shadowImage;
+    PhSampler shadowSampler;
 } MVPData;
 
 static PhStatus _mvp_descriptor_create(PhDeviceHandle hDevice, void *userdata, uint32_t frameIndex, void *out)
@@ -109,9 +128,9 @@ static PhStatus _mvp_descriptor_create(PhDeviceHandle hDevice, void *userdata, u
         .offset = 0,
         .range  = sizeof(MVP),
     };
-    VkDescriptorImageInfo imageInfos[MATERIAL_TEXTURE_COUNT];
-    PhDescriptorWrite writes[MATERIAL_TEXTURE_COUNT];
-    for (uint32_t i = 0; i < MATERIAL_TEXTURE_COUNT; i++)
+    VkDescriptorImageInfo imageInfos[DESCRIPTOR_IMAGE_COUNT];
+    PhDescriptorWrite writes[DESCRIPTOR_IMAGE_COUNT];
+    for (uint32_t i = 0; i < DESCRIPTOR_IMAGE_COUNT; i++)
     {
         imageInfos[i] = (VkDescriptorImageInfo){
             .sampler     = *params->textureSamplers[i],
@@ -202,6 +221,8 @@ static PhStatus initMVP(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *me
         MVPDescriptorCreateParams descriptorParams = {
             .pipeline    = pipeline,
             .uboPerFrame = &pOut->perFrameMVPUBO,
+            .textureImages[SHADOW_MAP_BINDING]   = &pOut->shadowImage,
+            .textureSamplers[SHADOW_MAP_BINDING] = &pOut->shadowSampler,
         };
         for (uint32_t t = 0; t < MATERIAL_TEXTURE_COUNT; t++)
         {
@@ -228,6 +249,155 @@ static PhStatus initMVP(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *me
             ph_device_per_frame_create(hDevice, mat->descriptorHandle, &descriptorParams));
     }
 
+    return PH_SUCCESS;
+}
+
+/* Orthographic sun camera covering the whole mesh. */
+static void _light_view_proj(const PhMesh *mesh, mat4 out, float *pTexelWorldSize)
+{
+    vec3 center;
+    glm_vec3_center((float *)mesh->boundsMin, (float *)mesh->boundsMax, center);
+    float radius = glm_vec3_distance((float *)mesh->boundsMin, (float *)mesh->boundsMax) * 0.5f;
+
+    vec4 sun = SUN_DIRECTION;
+    vec3 toSun = { sun[0], sun[1], sun[2] };
+    glm_vec3_normalize(toSun);
+    vec3 eye;
+    glm_vec3_scale(toSun, radius * 2.0f, eye);
+    glm_vec3_add(center, eye, eye);
+
+    mat4 view;
+    glm_lookat(eye, center, (vec3){ 0.0f, 1.0f, 0.0f }, view);
+
+    vec3 lo = { FLT_MAX, FLT_MAX, FLT_MAX };
+    vec3 hi = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+    for (int i = 0; i < 8; i++)
+    {
+        vec3 corner = {
+            (i & 1) ? mesh->boundsMax[0] : mesh->boundsMin[0],
+            (i & 2) ? mesh->boundsMax[1] : mesh->boundsMin[1],
+            (i & 4) ? mesh->boundsMax[2] : mesh->boundsMin[2],
+        };
+        vec3 p;
+        glm_mat4_mulv3(view, corner, 1.0f, p);
+        glm_vec3_minv(lo, p, lo);
+        glm_vec3_maxv(hi, p, hi);
+    }
+
+    /* The view looks down -Z, so the nearest point has the largest z. Vulkan depth is 0..1. */
+    mat4 proj;
+    glm_ortho_rh_zo(lo[0], hi[0], lo[1], hi[1], -hi[2] - 1.0f, -lo[2] + 1.0f, proj);
+    glm_mat4_mul(proj, view, out);
+    *pTexelWorldSize = fmaxf(hi[0] - lo[0], hi[1] - lo[1]) / (float)SHADOW_MAP_SIZE;
+}
+
+/* The scene and the sun don't move, so the shadow map is rendered once at startup. */
+static PhStatus renderShadowMap(PhDeviceHandle hDevice, PhPipeline *pipeline, PhMesh *mesh, MVPData *pOut)
+{
+    float texelWorldSize;
+    _light_view_proj(mesh, pOut->mvp.lightViewProj, &texelWorldSize);
+    glm_vec4_copy((vec4){ texelWorldSize, 1.0f / (float)SHADOW_MAP_SIZE, 0.0f, 0.0f }, pOut->mvp.shadowParams);
+    PH_LOG_INFO("Shadow map: %dx%d, %.1f cm per texel", SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, texelWorldSize * 100.0f);
+
+    PhImageCreateInfo imageInfo = {
+        .width  = SHADOW_MAP_SIZE,
+        .height = SHADOW_MAP_SIZE,
+        .format = SHADOW_FORMAT,
+        .usage  = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+    };
+    PH_CHECK(PH_LOG_ERROR, ph_device_image_create(hDevice, &imageInfo, &pOut->shadowImage));
+
+    PhSamplerCreateInfo samplerInfo = {
+        .magFilter     = VK_FILTER_LINEAR,
+        .minFilter     = VK_FILTER_LINEAR,
+        .addressModeU  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+        .addressModeV  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+        .addressModeW  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+        .compareEnable = VK_TRUE,
+        .compareOp     = VK_COMPARE_OP_LESS_OR_EQUAL,
+        .borderColor   = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+    };
+    PH_CHECK(PH_LOG_ERROR, ph_device_sampler_create(hDevice, &samplerInfo, &pOut->shadowSampler));
+
+    PhCommandBuffer cmd = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_device_command_buffer_create(hDevice, PH_QUEUE_TYPE_GRAPHICS_BIT, 1, &cmd));
+    VkCommandBufferBeginInfo beginInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    PH_VK_CHECK(PH_LOG_ERROR, vkBeginCommandBuffer(cmd, &beginInfo));
+
+    VkImageSubresourceRange depthRange = {
+        .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+        .levelCount = 1,
+        .layerCount = 1,
+    };
+    VkImageMemoryBarrier toAttachment = {
+        .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask       = 0,
+        .dstAccessMask       = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        .oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout           = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image               = pOut->shadowImage.image,
+        .subresourceRange    = depthRange,
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+        0, 0, NULL, 0, NULL, 1, &toAttachment);
+
+    VkRenderingAttachmentInfo depthAttachment = {
+        .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView   = pOut->shadowImage.defaultView,
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue  = { .depthStencil = { .depth = 1.0f } },
+    };
+    VkExtent2D extent = { SHADOW_MAP_SIZE, SHADOW_MAP_SIZE };
+    VkRenderingInfo renderingInfo = {
+        .sType            = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea       = { .extent = extent },
+        .layerCount       = 1,
+        .pDepthAttachment = &depthAttachment,
+    };
+    vkCmdBeginRendering(cmd, &renderingInfo);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
+    VkViewport viewport = { .width = (float)SHADOW_MAP_SIZE, .height = (float)SHADOW_MAP_SIZE, .maxDepth = 1.0f };
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    VkRect2D scissor = { .extent = extent };
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+    ShadowPushData push = { .deviceVertexBufferAddress = mesh->gpuVertexBuffer.deviceAddress };
+    glm_mat4_copy(pOut->mvp.lightViewProj, push.lightViewProj);
+    vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+    vkCmdBindIndexBuffer(cmd, mesh->gpuIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+    for (uint32_t s = 0; s < mesh->subMeshes.len; s++)
+    {
+        PhSubMesh *sub = &mesh->subMeshes.data[s];
+        vkCmdDrawIndexed(cmd, sub->numIndices, 1, sub->indicesHandle, 0, 0);
+    }
+    vkCmdEndRendering(cmd);
+
+    VkImageMemoryBarrier toSampled = toAttachment;
+    toSampled.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    toSampled.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    toSampled.oldLayout     = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    toSampled.newLayout     = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0, 0, NULL, 0, NULL, 1, &toSampled);
+    PH_VK_CHECK(PH_LOG_ERROR, vkEndCommandBuffer(cmd));
+
+    VkSubmitInfo submitInfo = {
+        .sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers    = &cmd,
+    };
+    PH_CHECK(PH_LOG_ERROR, ph_device_queue_submit(hDevice, PH_QUEUE_TYPE_GRAPHICS_BIT, &submitInfo));
+    PH_CHECK(PH_LOG_ERROR, ph_device_wait_idle(hDevice));
+    PH_CHECK(PH_LOG_ERROR, ph_device_command_buffer_destroy(hDevice, PH_QUEUE_TYPE_GRAPHICS_BIT, 1, &cmd));
     return PH_SUCCESS;
 }
 
@@ -409,6 +579,8 @@ int main(void) {
     PhPresentOptions presentOptions             = { 0 };
     PhDeviceHandle chosenDevice                 = { 0 };
     PhShaderModule triangleShader               = { 0 };
+    PhShaderModule shadowShader                 = { 0 };
+    PhPipeline shadowPipeline                   = { 0 };
     PhGraphicsPipelineOptions pipelineOptions   = PH_PIPELINE_OPTIONS_DEFAULT;
     PhPipeline pipeline                         = { 0 };
     PhImage presentImage                        = { 0 };
@@ -512,6 +684,21 @@ int main(void) {
         ph_device_per_frame_register(chosenDevice, sizeof(PhImage),
             _depth_image_create, _depth_image_destroy, _depth_image_recreate, &depthImageHandle));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(chosenDevice, depthImageHandle, &extent));
+
+    PhGraphicsPipelineOptions shadowOptions = PH_PIPELINE_OPTIONS_DEFAULT;
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/shadow.spv", &shadowShader));
+    shadowOptions.rasterStateInfo.cullMode                = VK_CULL_MODE_NONE;
+    shadowOptions.rasterStateInfo.depthBiasEnable         = VK_TRUE;
+    shadowOptions.rasterStateInfo.depthBiasConstantFactor = 1.0f;
+    shadowOptions.rasterStateInfo.depthBiasSlopeFactor    = 1.5f;
+    shadowOptions.stencilStateInfo.depthTestEnable        = VK_TRUE;
+    shadowOptions.stencilStateInfo.depthWriteEnable       = VK_TRUE;
+    shadowOptions.stencilStateInfo.depthCompareOp         = VK_COMPARE_OP_LESS;
+    shadowOptions.depthAttachmentFormat                   = SHADOW_FORMAT;
+    shadowOptions.pShaders                                = &shadowShader;
+    shadowOptions.shaderCount                             = 1;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, shadowOptions, &shadowPipeline));
+    PH_CHECK(PH_LOG_ERROR, renderShadowMap(chosenDevice, &shadowPipeline, &mesh, &mvp));
 
     PH_CHECK(PH_LOG_ERROR, initMVP(chosenDevice, &pipeline, &mesh, &mvp));
 
