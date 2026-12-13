@@ -160,6 +160,7 @@ struct SurfaceLight
     float3 specularWeight; // share of incoming reflected light returned, including horizon fade
     float roughness;
     float sunFraction; // share of `direct` that is sunlight, for contact shadows
+    float3 normal;     // world space, with the normal map applied
     float opacity;
 };
 
@@ -241,6 +242,7 @@ SurfaceLight shadeSurface(VertexOutput input, bool isFrontFace)
     result.specularWeight = specularWeight * (horizon * horizon);
     result.roughness = roughness;
     result.reflection = sampleReflection(R, roughness) * result.specularWeight * frame.ambientColor.w;
+    result.normal = N;
     result.direct = color + pushData.emissive.rgb;
     float directLuminance = dot(result.direct, float3(0.2126, 0.7152, 0.0722));
     result.sunFraction = directLuminance > 0.0 ? saturate(dot(sun, float3(0.2126, 0.7152, 0.0722)) / directLuminance) : 0.0;

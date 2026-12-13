@@ -37,6 +37,7 @@ struct SkyOutput
     float4 direct : SV_Target0;
     float4 ambient : SV_Target1;
     float4 reflection : SV_Target2;
+    float2 normal : SV_Target3;
 };
 
 [shader("fragment")]
@@ -54,5 +55,6 @@ SkyOutput fragMain(VertexOutput input)
     output.direct = float4(radiance, 0.0); // alpha: no sunlight to shadow
     output.ambient = float4(0.0, 0.0, 0.0, 1.0);
     output.reflection = float4(0.0, 0.0, 0.0, 1.0); // reflects nothing
+    output.normal = float2(0.0, 0.0);
     return output;
 }

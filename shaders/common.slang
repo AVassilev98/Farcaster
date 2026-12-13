@@ -62,7 +62,45 @@ struct Frame
     float4 displayParams; // x: display peak relative to SDR white, 1 for SDR output
     float4x4 reprojection; // view space -> last frame's unjittered clip space
     float4 taaParams;      // xy: this frame's projection jitter in NDC, z: frame number for noise
+    // Sky light for diffuse ambient: radiance as order-2 spherical harmonics (rgb), already
+    // convolved with the cosine lobe and scaled like ambientColor. See skyAmbient().
+    float4 skySH[9];
 };
+
+// Ambient light a surface facing world direction n receives from the sky, as the radiance
+// of a uniform sky that would light it the same: brighter and bluer facing up, dimmer
+// and warmer facing the ground.
+float3 skyAmbient(Frame frame, float3 n)
+{
+    float3 result = frame.skySH[0].rgb * 0.282095
+                  + frame.skySH[1].rgb * (0.488603 * n.y)
+                  + frame.skySH[2].rgb * (0.488603 * n.z)
+                  + frame.skySH[3].rgb * (0.488603 * n.x)
+                  + frame.skySH[4].rgb * (1.092548 * n.x * n.y)
+                  + frame.skySH[5].rgb * (1.092548 * n.y * n.z)
+                  + frame.skySH[6].rgb * (0.315392 * (3.0 * n.z * n.z - 1.0))
+                  + frame.skySH[7].rgb * (1.092548 * n.x * n.z)
+                  + frame.skySH[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y));
+    return max(result, 0.0);
+}
+
+// Unit vector <-> two values in [-1, 1] (octahedral mapping)
+float2 octEncode(float3 n)
+{
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    float2 e = n.xy;
+    if (n.z < 0.0)
+        e = (1.0 - abs(n.yx)) * select(e >= 0.0, float2(1.0), float2(-1.0));
+    return e;
+}
+
+float3 octDecode(float2 e)
+{
+    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.xy += select(n.xy >= 0.0, float2(-t), float2(t));
+    return normalize(n);
+}
 
 // One triangle covering the screen; ndc runs -1..1 across it. Vertex IDs 0, 1, 2.
 float2 fullscreenNdc(uint vertexID)

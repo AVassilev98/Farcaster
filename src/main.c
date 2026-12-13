@@ -22,6 +22,7 @@
 
 #define DEPTH_FORMAT VK_FORMAT_D32_SFLOAT
 #define HDR_FORMAT   VK_FORMAT_R16G16B16A16_SFLOAT
+#define NORMAL_FORMAT VK_FORMAT_R16G16_SFLOAT
 #define AO_FORMAT    VK_FORMAT_R8G8_UNORM  /* r: ambient occlusion, g: contact shadow */
 #define SHADOW_FORMAT VK_FORMAT_D32_SFLOAT
 #define SHADOW_MAP_SIZE 4096
@@ -174,7 +175,8 @@ typedef struct BloomSets {
 typedef struct FrameTargets {
     PhPerFrameResourceHandle direct;        /* HDR: sun, point lights, emission, sky */
     PhPerFrameResourceHandle ambient;       /* HDR: response to ambient and bounce light */
-    PhPerFrameResourceHandle reflection;    /* HDR: sky reflection, before occlusion */
+    PhPerFrameResourceHandle reflection;    /* HDR: reflectance (rgb) and roughness (a) */
+    PhPerFrameResourceHandle normal;        /* octahedral world-space normal */
     PhPerFrameResourceHandle ao;            /* ambient occlusion */
     PhPerFrameResourceHandle gi;            /* HDR: bounce irradiance / pi */
     PhPerFrameResourceHandle ssaoSets;      /* descriptor sets, rewritten each frame */
@@ -447,6 +449,7 @@ static PhStatus initFrameTargets(PhDeviceHandle hDevice, ScenePipelines *pipelin
     PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 1, &pOut->direct));
     PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 1, &pOut->ambient));
     PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 1, &pOut->reflection));
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, NORMAL_FORMAT, 1, &pOut->normal));
     PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, AO_FORMAT, 1, &pOut->ao));
     /* Bounce light is soft and blurred anyway: half resolution, a quarter of the cost. */
     PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, SSGI_DIVISOR, &pOut->gi));
@@ -515,6 +518,7 @@ typedef struct MVP {
     vec4 displayParams;     /* x: display peak relative to SDR white, 1 for SDR */
     mat4 reprojection;      /* view space -> last frame's unjittered clip space */
     vec4 taaParams;         /* xy: projection jitter in NDC, z: frame number for noise */
+    vec4 skySH[9];          /* sky light for diffuse ambient: convolved order-2 SH, rgb */
 } MVP;
 
 /* Descriptor bindings: the material's textures, then the shadow map. */
@@ -933,7 +937,51 @@ static void _env_prefilter(const EnvLevel *mips, uint32_t count, const vec3 N, f
 
 /* Prefilters the sky into REFLECTION_LEVELS half-float RGBA levels, packed one after
  * another, and uploads them as one mipmapped image. */
-static PhStatus _reflection_bake(PhDeviceHandle hDevice, const float *pixels, uint32_t width, uint32_t height, PhImage *pOut)
+/* Real spherical harmonics up to order 2, at unit direction n. */
+static void _sh_basis(const vec3 n, float y[9])
+{
+    y[0] = 0.282095f;
+    y[1] = 0.488603f * n[1];
+    y[2] = 0.488603f * n[2];
+    y[3] = 0.488603f * n[0];
+    y[4] = 1.092548f * n[0] * n[1];
+    y[5] = 1.092548f * n[1] * n[2];
+    y[6] = 0.315392f * (3.0f * n[2] * n[2] - 1.0f);
+    y[7] = 1.092548f * n[0] * n[2];
+    y[8] = 0.546274f * (n[0] * n[0] - n[1] * n[1]);
+}
+
+/* Projects the sky onto order-2 SH and convolves it with the cosine lobe (Ramamoorthi and
+ * Hanrahan, "An Efficient Representation for Irradiance Environment Maps"), divided by
+ * pi: evaluated at a normal, it gives the radiance of a uniform sky that would light a
+ * surface facing that way the same. */
+static void _sky_sh(const EnvLevel *level, float out[9][3])
+{
+    double sum[9][3] = { { 0 } };
+    for (uint32_t y = 0; y < level->height; y++)
+    {
+        float v = ((float)y + 0.5f) / (float)level->height;
+        float solidAngle = (2.0f * GLM_PIf / (float)level->width) * (GLM_PIf / (float)level->height) * sinf(GLM_PIf * v);
+        for (uint32_t x = 0; x < level->width; x++)
+        {
+            vec3 dir;
+            _equirect_direction(((float)x + 0.5f) / (float)level->width, v, dir);
+            float basis[9];
+            _sh_basis(dir, basis);
+            const float *p = &level->rgb[((size_t)y * level->width + x) * 3];
+            for (int k = 0; k < 9; k++)
+                for (int c = 0; c < 3; c++)
+                    sum[k][c] += (double)(p[c] * basis[k] * solidAngle);
+        }
+    }
+    const float band[9] = { 1.0f, 2.0f / 3.0f, 2.0f / 3.0f, 2.0f / 3.0f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f };
+    for (int k = 0; k < 9; k++)
+        for (int c = 0; c < 3; c++)
+            out[k][c] = (float)sum[k][c] * band[k];  /* A_l / pi */
+}
+
+static PhStatus _reflection_bake(PhDeviceHandle hDevice, const float *pixels, uint32_t width, uint32_t height, PhImage *pOut,
+                                 float sh[9][3])
 {
     double start = glfwGetTime();
 
@@ -959,6 +1007,8 @@ static PhStatus _reflection_bake(PhDeviceHandle hDevice, const float *pixels, ui
             for (int c = 0; c < 3; c++)
                 dst[c] /= (float)((sx1 - sx0) * (sy1 - sy0));
         }
+    _sky_sh(&mips[0], sh);  /* without the sun, like the reflections: the sun light covers it */
+
     while (mipCount < PH_NUM_ELEMS(mips) && mips[mipCount - 1].width >= 8 && mips[mipCount - 1].height >= 4)
     {
         const EnvLevel *src = &mips[mipCount - 1];
@@ -1044,6 +1094,11 @@ static PhStatus loadSky(PhDeviceHandle hDevice, PhPipeline *skyPipeline, MVPData
 {
     glm_vec4_copy((vec4){ AMBIENT_INTENSITY, AMBIENT_INTENSITY, AMBIENT_INTENSITY, REFLECTION_INTENSITY * AMBIENT_INTENSITY },
                   pOut->mvp.ambientColor);
+    /* Without a sky: uniform grey sky light. */
+    for (int k = 0; k < 9; k++)
+        glm_vec4_zero(pOut->mvp.skySH[k]);
+    float dc = AMBIENT_INTENSITY / 0.282095f;
+    glm_vec4_copy((vec4){ dc, dc, dc, 0.0f }, pOut->mvp.skySH[0]);
     pOut->hasSky = false;
 
     float   *pixels = NULL;
@@ -1095,7 +1150,8 @@ static PhStatus loadSky(PhDeviceHandle hDevice, PhPipeline *skyPipeline, MVPData
     {
         PH_LOG_WARN("No sun visible in %s; using SUN_DIRECTION", SKY_PATH);
     }
-    PhStatus bakeStatus = _reflection_bake(hDevice, pixels, width, height, &pOut->reflectionImage);
+    float    sh[9][3];
+    PhStatus bakeStatus = _reflection_bake(hDevice, pixels, width, height, &pOut->reflectionImage, sh);
     ph_hdr_image_free(pixels);
     if (bakeStatus != PH_SUCCESS)
     {
@@ -1111,7 +1167,27 @@ static PhStatus loadSky(PhDeviceHandle hDevice, PhPipeline *skyPipeline, MVPData
             pOut->mvp.ambientColor[c] = AMBIENT_INTENSITY * avg[c] / luminance;
     }
     if (clampedLuminance > 0.0)
-        pOut->mvp.ambientColor[3] = (float)(REFLECTION_INTENSITY * AMBIENT_INTENSITY / (clampedLuminance / weight));
+    {
+        /* Both scaled so the open sky's average becomes AMBIENT_INTENSITY: the scene is
+         * mostly enclosed, which the screen-space passes can't account for. */
+        float scale = (float)(AMBIENT_INTENSITY / (clampedLuminance / weight));
+        pOut->mvp.ambientColor[3] = REFLECTION_INTENSITY * scale;
+        for (int k = 0; k < 9; k++)
+            glm_vec4_copy((vec4){ sh[k][0] * scale, sh[k][1] * scale, sh[k][2] * scale, 0.0f }, pOut->mvp.skySH[k]);
+        vec3 up = { 0.0f, 1.0f, 0.0f }, down = { 0.0f, -1.0f, 0.0f };
+        float yUp[9], yDown[9];
+        _sh_basis(up, yUp);
+        _sh_basis(down, yDown);
+        float lu[3] = { 0 }, ld[3] = { 0 };
+        for (int k = 0; k < 9; k++)
+            for (int c = 0; c < 3; c++)
+            {
+                lu[c] += pOut->mvp.skySH[k][c] * yUp[k];
+                ld[c] += pOut->mvp.skySH[k][c] * yDown[k];
+            }
+        PH_LOG_INFO("Sky light: facing up (%.3f, %.3f, %.3f), facing down (%.3f, %.3f, %.3f)",
+                    lu[0], lu[1], lu[2], ld[0], ld[1], ld[2]);
+    }
     PH_LOG_INFO("Sky: %ux%u, average upper-hemisphere radiance (%.2f, %.2f, %.2f)", width, height, avg[0], avg[1], avg[2]);
 
     PhImageCreateInfo imageInfo = {
@@ -1504,7 +1580,7 @@ static void _set_viewport(VkCommandBuffer buffer, VkExtent2D extent)
 /* Points this frame's SSAO, SSGI and composite descriptor sets at this frame's targets. */
 static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, PhImage *depthImage,
                                  RenderTarget *direct, RenderTarget *ambient, RenderTarget *reflection,
-                                 RenderTarget *ao, RenderTarget *gi, RenderTarget *ssr,
+                                 RenderTarget *normal, RenderTarget *ao, RenderTarget *gi, RenderTarget *ssr,
                                  PhDescriptorSet *pSsaoSet, PhDescriptorSet *pSsgiSet, PhDescriptorSet *pCompositeSet)
 {
     VkDescriptorImageInfo depthInfo = {
@@ -1514,7 +1590,7 @@ static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, P
     VkDescriptorImageInfo directInfo = {
         targets->pointSampler, direct->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
-    VkDescriptorImageInfo compositeInfos[7] = {
+    VkDescriptorImageInfo compositeInfos[8] = {
         directInfo,
         { targets->pointSampler, ambient->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { targets->pointSampler, ao->image.defaultView,      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
@@ -1522,13 +1598,14 @@ static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, P
         { targets->linearSampler, gi->image.defaultView,     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { targets->pointSampler, reflection->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { targets->linearSampler, ssr->image.defaultView,    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { targets->pointSampler, normal->image.defaultView,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
     };
-    PhDescriptorWrite writes[10] = {
+    PhDescriptorWrite writes[11] = {
         { .set = *pSsaoSet, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &depthInfo },
         { .set = *pSsgiSet, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &depthInfo },
         { .set = *pSsgiSet, .binding = 1, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &directInfo },
     };
-    for (uint32_t i = 0; i < 7; i++)
+    for (uint32_t i = 0; i < 8; i++)
         writes[3 + i] = (PhDescriptorWrite){
             .set = *pCompositeSet, .binding = i, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .count = 1, .pImageInfo = &compositeInfos[i],
@@ -1842,13 +1919,14 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     PhCommandBuffer buffer = { 0 };
     PhSemaphore finishedSemaphore = { 0 };
     PhUBO *pUbo = NULL;
-    RenderTarget *direct, *ambient, *reflection, *ao, *gi, *color;
+    RenderTarget *direct, *ambient, *reflection, *normal, *ao, *gi, *color;
     PhDescriptorSet *pSsaoSet, *pSsgiSet, *pCompositeSet;
 
     PH_CHECK(PH_LOG_ERROR, ph_ubo_per_frame_get(device, &pMVP->perFrameMVPUBO, &pUbo));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->direct, (void **)&direct));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ambient, (void **)&ambient));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->reflection, (void **)&reflection));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->normal, (void **)&normal));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ao, (void **)&ao));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->gi, (void **)&gi));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->color, (void **)&color));
@@ -1857,7 +1935,7 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->compositeSets, (void **)&pCompositeSet));
     RenderTarget *ssr;
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->ssr, (void **)&ssr));
-    PH_CHECK(PH_LOG_ERROR, _post_sets_write(device, targets, depthImage, direct, ambient, reflection, ao, gi, ssr,
+    PH_CHECK(PH_LOG_ERROR, _post_sets_write(device, targets, depthImage, direct, ambient, reflection, normal, ao, gi, ssr,
                                             pSsaoSet, pSsgiSet, pCompositeSet));
     FrameHistory history;
     PH_CHECK(PH_LOG_ERROR, _frame_history_get(device, image->extent, &history));
@@ -1886,6 +1964,8 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
         _image_barrier(reflection->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+        _image_barrier(normal->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
         _image_barrier(depthImage->image, VK_IMAGE_ASPECT_DEPTH_BIT, 0,
                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL),
@@ -1895,10 +1975,11 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
         0, 0, NULL, 0, NULL, PH_NUM_ELEMS(sceneBarriers), sceneBarriers);
 
-    VkRenderingAttachmentInfo sceneColor[3] = {
+    VkRenderingAttachmentInfo sceneColor[4] = {
         _color_attachment(&direct->image, VK_ATTACHMENT_LOAD_OP_CLEAR),
         _color_attachment(&ambient->image, VK_ATTACHMENT_LOAD_OP_CLEAR),
         _color_attachment(&reflection->image, VK_ATTACHMENT_LOAD_OP_CLEAR),
+        _color_attachment(&normal->image, VK_ATTACHMENT_LOAD_OP_CLEAR),
     };
     VkRenderingAttachmentInfo sceneDepth = {
         .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -2152,6 +2233,8 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
 
     /* ---- Composite, then blended surfaces ------------------------------------- */
     VkImageMemoryBarrier compositeBarriers[] = {
+        _image_barrier(normal->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         _image_barrier(ssr->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         _image_barrier(gi->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
@@ -2330,9 +2413,9 @@ int main(void) {
 
     VkFormat colorFormat = presentOptions.format.format;
     PhColorBlendAttachmentOptions blendAttachment = PH_COLOR_BLEND_ATTACHMENT_OPTIONS_DEFAULT;
-    /* The scene pass writes three HDR targets: direct light, ambient response, reflection. */
-    VkFormat sceneFormats[3] = { HDR_FORMAT, HDR_FORMAT, HDR_FORMAT };
-    PhColorBlendAttachmentOptions sceneBlends[3] = { blendAttachment, blendAttachment, blendAttachment };
+    /* The scene pass writes direct light, ambient response, reflectance and the normal. */
+    VkFormat sceneFormats[4] = { HDR_FORMAT, HDR_FORMAT, HDR_FORMAT, NORMAL_FORMAT };
+    PhColorBlendAttachmentOptions sceneBlends[4] = { blendAttachment, blendAttachment, blendAttachment, blendAttachment };
 
     VkVertexInputAttributeDescription vertexAttributes[] = {
         { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(PhVertex, position) },

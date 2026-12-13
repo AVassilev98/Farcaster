@@ -1,5 +1,5 @@
 // Combines the scene targets into the HDR colour target:
-// direct (contact-shadowed) + response * (ambient light * AO + bounce light)
+// direct (contact-shadowed) + response * (sky light * AO + bounce light)
 // + reflectance * reflected light * AO, with AO and bounce blurred.
 #include "screenspace.slang"
 
@@ -28,6 +28,8 @@ Sampler2D giTexture; // lower resolution, bilinear filtering
 Sampler2D reflectanceTexture; // rgb: share of reflected light returned, a: roughness
 [[vk::binding(6, 0)]]
 Sampler2D ssrTexture; // lower resolution, bilinear: light arriving along the reflection
+[[vk::binding(7, 0)]]
+Sampler2D normalTexture; // octahedral world-space normal
 
 [shader("vertex")]
 FullscreenOutput vertMain(uint vertexID: SV_VertexID)
@@ -86,6 +88,7 @@ float4 fragMain(FullscreenOutput input)
     // Reflections are occluded like ambient light: a crude but cheap specular occlusion.
     float3 reflectance = reflectanceTexture.SampleLevel(input.uv, 0.0).rgb;
     float3 reflection = reflectance * ssrTexture.SampleLevel(input.uv, 0.0).rgb * ao;
-    float3 color = direct + response * (frame.ambientColor.rgb * ao + bounce) + reflection;
+    float3 skyLight = skyAmbient(frame, octDecode(normalTexture.SampleLevel(input.uv, 0.0).rg));
+    float3 color = direct + response * (skyLight * ao + bounce) + reflection;
     return float4(color, 1.0);
 }
