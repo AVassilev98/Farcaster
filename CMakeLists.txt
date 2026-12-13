@@ -69,6 +69,7 @@ set(SHADER_SOURCES
     shaders/taa.slang
     shaders/volumetric.slang
     shaders/volumetric_apply.slang
+    shaders/exposure.slang
 )
 set(SHADER_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/shaders/common.slang

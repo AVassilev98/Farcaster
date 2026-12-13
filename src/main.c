@@ -73,7 +73,22 @@ typedef struct ScenePipelines {
     PhPipeline taa;             /* colour + history -> anti-aliased colour */
     PhPipeline volumetric;      /* depth + shadow map -> scattered sunlight, transmittance */
     PhPipeline volumetricApply; /* blends the scattering onto colour */
+    PhPipeline exposure;        /* bloom level + last value -> adapted average luminance */
 } ScenePipelines;
+
+/* Auto exposure: the scene's average (log) luminance is mapped to EXPOSURE_KEY, within
+ * the exposure range, adapting over time. Raise the key for a brighter image overall. */
+#define EXPOSURE_KEY        0.2f
+#define EXPOSURE_MIN        0.25f   /* how far a bright view may be darkened */
+#define EXPOSURE_MAX        4.0f    /* how far a dark view may be brightened */
+#define EXPOSURE_ADAPT_SPEED 1.5f   /* per second */
+
+typedef struct ExposurePushData {
+    float deltaTime;
+    float adaptSpeed;
+    uint32_t historyValid;
+    float _pad;
+} ExposurePushData;
 
 /* Volumetric light: sunlight scattered by the air, shadowed by the shadow map. */
 #define VOLUMETRIC_ENABLED      1
@@ -126,6 +141,10 @@ typedef struct TonemapPushData {
     uint64_t frameAddress;
     float bloomStrength;
     float bloomLevels;
+    float exposureKey;
+    float minExposure;
+    float maxExposure;
+    float _pad;
 } TonemapPushData;
 
 /* Descriptor sets for the bloom and tonemap passes, one per pass. */
@@ -133,6 +152,7 @@ typedef struct BloomSets {
     PhDescriptorSet down[BLOOM_LEVELS];     /* reads colour, then level i - 1 */
     PhDescriptorSet up[BLOOM_LEVELS - 1];   /* reads level i + 1 */
     PhDescriptorSet tonemap;
+    PhDescriptorSet exposure;
 } BloomSets;
 
 /* Per-frame render targets between the scene pass and the composite. */
@@ -153,6 +173,7 @@ typedef struct FrameTargets {
     PhPerFrameResourceHandle volumetric;    /* HDR, reduced resolution: scattered light, transmittance */
     PhPerFrameResourceHandle volumetricSets;
     PhPerFrameResourceHandle volumetricApplySets;
+    PhPerFrameResourceHandle exposure;      /* 1x1: adapted average log2 luminance; the other frame's is last value */
     PhDescriptorSet          currentVolumetricApplySet;  /* this frame's, while recording */
     PhSampler                pointSampler;
     PhSampler                linearSampler;  /* for upsampling lower-resolution targets */
@@ -386,6 +407,7 @@ static PhStatus _bloom_sets_create(PhDeviceHandle hDevice, void *userdata, uint3
         PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_allocate(hDevice, pipelines->bloomDown.pSetLayouts, 1, &sets->down[i]));
     for (uint32_t i = 0; i < BLOOM_LEVELS - 1; i++)
         PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_allocate(hDevice, pipelines->bloomUp.pSetLayouts, 1, &sets->up[i]));
+    PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_allocate(hDevice, pipelines->exposure.pSetLayouts, 1, &sets->exposure));
     return ph_device_descriptor_sets_allocate(hDevice, pipelines->tonemap.pSetLayouts, 1, &sets->tonemap);
 }
 
@@ -395,6 +417,7 @@ static void _bloom_sets_destroy(PhDeviceHandle hDevice, void *resource)
     ph_device_descriptor_sets_free(hDevice, sets->down, BLOOM_LEVELS);
     ph_device_descriptor_sets_free(hDevice, sets->up, BLOOM_LEVELS - 1);
     ph_device_descriptor_sets_free(hDevice, &sets->tonemap, 1);
+    ph_device_descriptor_sets_free(hDevice, &sets->exposure, 1);
 }
 
 static PhStatus initFrameTargets(PhDeviceHandle hDevice, ScenePipelines *pipelines, FrameTargets *pOut)
@@ -437,6 +460,9 @@ static PhStatus initFrameTargets(PhDeviceHandle hDevice, ScenePipelines *pipelin
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_register(hDevice, sizeof(PhDescriptorSet),
         _frame_set_create, _frame_set_destroy, NULL, &pOut->volumetricApplySets));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_create(hDevice, pOut->volumetricApplySets, &pipelines->volumetricApply));
+
+    /* A divisor this large always gives a 1x1 target. */
+    PH_CHECK(PH_LOG_ERROR, _render_target_register(hDevice, extent, HDR_FORMAT, 1u << 30, &pOut->exposure));
 
     PhSamplerCreateInfo samplerInfo = {
         .magFilter    = VK_FILTER_NEAREST,
@@ -1485,19 +1511,41 @@ static PhStatus _post_sets_write(PhDeviceHandle device, FrameTargets *targets, P
     return ph_device_descriptor_sets_write(device, writes, PH_NUM_ELEMS(writes));
 }
 
+/* What this frame may read from the last one: TAA and exposure keep per-frame
+ * targets whose other copy holds last frame's result. Unusable on the first frame
+ * and after a resize, which recreates the targets. */
+typedef struct FrameHistory {
+    bool     valid;
+    uint32_t previousIndex; /* per-frame resource index of last frame's copy */
+    float    deltaTime;     /* seconds since last frame */
+} FrameHistory;
+
+static PhStatus _frame_history_get(PhDeviceHandle device, VkExtent2D extent, FrameHistory *out)
+{
+    static VkExtent2D s_extent;
+    static bool       s_started;
+    static double     s_lastTime;
+
+    size_t frameIndex;
+    PH_CHECK(PH_LOG_ERROR, ph_device_frame_index_get(device, &frameIndex));
+    double now = glfwGetTime();
+    out->previousIndex = (uint32_t)((frameIndex + TAA_HISTORY_FRAMES - 1) % TAA_HISTORY_FRAMES);
+    out->valid         = s_started && s_extent.width == extent.width && s_extent.height == extent.height;
+    out->deltaTime     = s_started ? (float)glm_clamp(now - s_lastTime, 0.0, 0.25) : 0.0f;
+    s_started  = true;
+    s_extent   = extent;
+    s_lastTime = now;
+    return PH_SUCCESS;
+}
+
 /* TAA: blends this frame's colour into the history (the other frame's TAA target)
  * and writes the result to this frame's TAA target, which is next frame's history.
  * Expects colour as a written colour attachment and depth as read-only. */
 static PhStatus _taa_resolve(PhDeviceHandle device, VkCommandBuffer buffer, ScenePipelines *pipelines,
                              FrameTargets *targets, PhUBO *pUbo, PhImage *depthImage, RenderTarget *color,
-                             VkExtent2D extent, RenderTarget **ppOut)
+                             VkExtent2D extent, const FrameHistory *pHistory, RenderTarget **ppOut)
 {
-    static VkExtent2D s_historyExtent;
-    static bool       s_hasHistory;
-
-    size_t frameIndex;
-    PH_CHECK(PH_LOG_ERROR, ph_device_frame_index_get(device, &frameIndex));
-    uint32_t previousIndex = (uint32_t)((frameIndex + TAA_HISTORY_FRAMES - 1) % TAA_HISTORY_FRAMES);
+    uint32_t previousIndex = pHistory->previousIndex;
 
     RenderTarget    *output, *history;
     PhDescriptorSet *pSet;
@@ -1505,10 +1553,7 @@ static PhStatus _taa_resolve(PhDeviceHandle device, VkCommandBuffer buffer, Scen
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get_at(device, targets->taa, previousIndex, (void **)&history));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->taaSets, (void **)&pSet));
 
-    /* The history is only usable if the last frame wrote it at this size. */
-    bool historyValid = s_hasHistory && s_historyExtent.width == extent.width && s_historyExtent.height == extent.height;
-    s_hasHistory    = true;
-    s_historyExtent = extent;
+    bool historyValid = pHistory->valid;
 
     VkDescriptorImageInfo infos[3] = {
         { targets->pointSampler, color->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
@@ -1562,17 +1607,23 @@ static PhStatus _taa_resolve(PhDeviceHandle device, VkCommandBuffer buffer, Scen
  * level back onto the one above, then mixes the result into colour and maps it to the
  * swapchain image. Expects colour as a written colour attachment. */
 static PhStatus _bloom_and_tonemap(PhDeviceHandle device, VkCommandBuffer buffer, ScenePipelines *pipelines,
-                                   FrameTargets *targets, PhUBO *pUbo, RenderTarget *color, PhImage *image)
+                                   FrameTargets *targets, PhUBO *pUbo, RenderTarget *color, PhImage *image,
+                                   const FrameHistory *pHistory)
 {
     RenderTarget *levels[BLOOM_LEVELS];
     BloomSets    *sets;
+    RenderTarget *exposure, *previousExposure;
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->exposure, (void **)&exposure));
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get_at(device, targets->exposure, pHistory->previousIndex, (void **)&previousExposure));
+    /* The exposure meters this level: small, and readable once the downsampling is done. */
+    const uint32_t meterLevel = BLOOM_LEVELS - 2;
     for (uint32_t i = 0; i < BLOOM_LEVELS; i++)
         PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->bloom[i], (void **)&levels[i]));
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->bloomSets, (void **)&sets));
 
     /* Point this frame's sets at this frame's targets. */
-    VkDescriptorImageInfo infos[2 * BLOOM_LEVELS + 1];
-    PhDescriptorWrite     writes[2 * BLOOM_LEVELS + 1];
+    VkDescriptorImageInfo infos[2 * BLOOM_LEVELS + 3];
+    PhDescriptorWrite     writes[2 * BLOOM_LEVELS + 3];
     uint32_t              n = 0;
     for (uint32_t i = 0; i < BLOOM_LEVELS; i++)
     {
@@ -1597,7 +1648,20 @@ static PhStatus _bloom_and_tonemap(PhDeviceHandle device, VkCommandBuffer buffer
     writes[n] = (PhDescriptorWrite){ .set = sets->tonemap, .binding = 1, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                      .count = 1, .pImageInfo = &infos[n] };
     n++;
+    infos[n]  = (VkDescriptorImageInfo){ targets->pointSampler, exposure->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    writes[n] = (PhDescriptorWrite){ .set = sets->tonemap, .binding = 2, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                     .count = 1, .pImageInfo = &infos[n] };
+    n++;
     PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_write(device, writes, n));
+    VkDescriptorImageInfo exposureInfos[2] = {
+        { targets->linearSampler, levels[meterLevel]->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { targets->pointSampler, previousExposure->image.defaultView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+    };
+    PhDescriptorWrite exposureWrites[2] = {
+        { .set = sets->exposure, .binding = 0, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &exposureInfos[0] },
+        { .set = sets->exposure, .binding = 1, .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .count = 1, .pImageInfo = &exposureInfos[1] },
+    };
+    PH_CHECK(PH_LOG_ERROR, ph_device_descriptor_sets_write(device, exposureWrites, PH_NUM_ELEMS(exposureWrites)));
 
     VkExtent2D extent = image->extent;
     const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -1632,6 +1696,40 @@ static PhStatus _bloom_and_tonemap(PhDeviceHandle device, VkCommandBuffer buffer
         vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->bloomDown.pipeline);
         vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->bloomDown.layout, 0, 1, &sets->down[i], 0, NULL);
         vkCmdPushConstants(buffer, pipelines->bloomDown.layout, stages, 0, sizeof(push), &push);
+        vkCmdDraw(buffer, 3, 1, 0, 0);
+        vkCmdEndRendering(buffer);
+    }
+
+    /* Auto exposure, from a small level before the upsampling adds onto it. Last
+     * frame's value was left shader-readable by its final pass; without one, it is
+     * only made readable, and the shader ignores it. */
+    {
+        VkImageMemoryBarrier barriers[] = {
+            _image_barrier(exposure->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+            _image_barrier(previousExposure->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_SHADER_READ_BIT,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        };
+        vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            0, 0, NULL, 0, NULL, pHistory->valid ? 1 : 2, barriers);
+
+        VkExtent2D one = { 1, 1 };
+        VkRenderingAttachmentInfo attachment = _color_attachment(&exposure->image, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+        VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { .extent = one }, .layerCount = 1,
+            .colorAttachmentCount = 1, .pColorAttachments = &attachment,
+        };
+        ExposurePushData push = {
+            .deltaTime    = pHistory->deltaTime,
+            .adaptSpeed   = EXPOSURE_ADAPT_SPEED,
+            .historyValid = pHistory->valid,
+        };
+        vkCmdBeginRendering(buffer, &info);
+        _set_viewport(buffer, one);
+        vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->exposure.pipeline);
+        vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines->exposure.layout, 0, 1, &sets->exposure, 0, NULL);
+        vkCmdPushConstants(buffer, pipelines->exposure.layout, stages, 0, sizeof(push), &push);
         vkCmdDraw(buffer, 3, 1, 0, 0);
         vkCmdEndRendering(buffer);
     }
@@ -1677,6 +1775,8 @@ static PhStatus _bloom_and_tonemap(PhDeviceHandle device, VkCommandBuffer buffer
     VkImageMemoryBarrier finalBarriers[] = {
         _image_barrier(levels[0]->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+        _image_barrier(exposure->image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
         _image_barrier(image->image, VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
     };
@@ -1694,6 +1794,9 @@ static PhStatus _bloom_and_tonemap(PhDeviceHandle device, VkCommandBuffer buffer
         .frameAddress  = pUbo->ubo.deviceAddress,
         .bloomStrength = BLOOM_STRENGTH,
         .bloomLevels   = (float)BLOOM_LEVELS,
+        .exposureKey   = EXPOSURE_KEY,
+        .minExposure   = EXPOSURE_MIN,
+        .maxExposure   = EXPOSURE_MAX,
     };
     vkCmdBeginRendering(buffer, &info);
     _set_viewport(buffer, extent);
@@ -1729,6 +1832,8 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
     PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, targets->compositeSets, (void **)&pCompositeSet));
     PH_CHECK(PH_LOG_ERROR, _post_sets_write(device, targets, depthImage, direct, ambient, reflection, ao, gi,
                                             pSsaoSet, pSsgiSet, pCompositeSet));
+    FrameHistory history;
+    PH_CHECK(PH_LOG_ERROR, _frame_history_get(device, image->extent, &history));
 
     PushData pushData = {
         .deviceUBOAddress = pUbo->ubo.deviceAddress,
@@ -2044,8 +2149,8 @@ PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, FrameT
 
     RenderTarget *resolved = color;
     if (TAA_ENABLED)
-        PH_CHECK(PH_LOG_ERROR, _taa_resolve(device, buffer, pipelines, targets, pUbo, depthImage, color, extent, &resolved));
-    PH_CHECK(PH_LOG_ERROR, _bloom_and_tonemap(device, buffer, pipelines, targets, pUbo, resolved, image));
+        PH_CHECK(PH_LOG_ERROR, _taa_resolve(device, buffer, pipelines, targets, pUbo, depthImage, color, extent, &history, &resolved));
+    PH_CHECK(PH_LOG_ERROR, _bloom_and_tonemap(device, buffer, pipelines, targets, pUbo, resolved, image, &history));
     PH_VK_CHECK(PH_LOG_ERROR, vkEndCommandBuffer(buffer));
 
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -2302,6 +2407,14 @@ int main(void) {
     volumetricApplyOptions.pShaders               = &volumetricApplyShader;
     volumetricApplyOptions.pColorBlendAttachments = &transmittanceBlend;
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, volumetricApplyOptions, &pipelines.volumetricApply));
+
+    /* Exposure: one pixel. */
+    PhShaderModule exposureShader = { 0 };
+    PH_CHECK(PH_LOG_ERROR, ph_create_shader_module(chosenDevice, SHADER_DIR "/exposure.spv", &exposureShader));
+    PhGraphicsPipelineOptions exposureOptions = ssaoOptions;
+    exposureOptions.pShaders                = &exposureShader;
+    exposureOptions.pColorAttachmentFormats = &hdrTargetFormat;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, exposureOptions, &pipelines.exposure));
 
     /* TAA: full-screen into the HDR TAA target. */
     PhShaderModule taaShader = { 0 };
