@@ -27,8 +27,16 @@ typedef struct PushData {
     vec4 baseColorFactor;
     float metallicFactor;
     float roughnessFactor;
-    float _pad[2];
+    float alphaCutoff;
+    uint32_t alphaMode;
 } PushData;
+
+/* Variants of the scene pipeline; they share one shader and pipeline layout. */
+typedef struct ScenePipelines {
+    PhPipeline opaque;          /* back faces culled */
+    PhPipeline opaqueTwoSided;  /* no culling, for double-sided materials */
+    PhPipeline blend;           /* no culling, alpha blending, no depth writes */
+} ScenePipelines;
 
 /* Direction towards the sun: the azimuth of the SUN node in NewSponza_Main_glTF_003.gltf,
  * raised to 75 degrees above the horizon. */
@@ -376,7 +384,11 @@ static PhStatus renderShadowMap(PhDeviceHandle hDevice, PhPipeline *pipeline, Ph
     vkCmdBindIndexBuffer(cmd, mesh->gpuIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
     for (uint32_t s = 0; s < mesh->subMeshes.len; s++)
     {
+        /* Blended surfaces (decals, glass) don't cast shadows. Masked ones cast
+         * shadows from their whole geometry, as the shadow pass doesn't sample textures. */
         PhSubMesh *sub = &mesh->subMeshes.data[s];
+        if (mesh->materials.data[sub->materialHandle].alphaMode == PH_ALPHA_MODE_BLEND)
+            continue;
         vkCmdDrawIndexed(cmd, sub->numIndices, 1, sub->indicesHandle, 0, 0);
     }
     vkCmdEndRendering(cmd);
@@ -422,7 +434,45 @@ static PhStatus updateMVP(PhDeviceHandle hDevice, MVPData *pData, uint32_t frame
     return PH_SUCCESS;
 }
 
-PhStatus renderTriangle(PhDeviceHandle device, PhPipeline *pipeline, PhMesh *mesh, PhImage *image, PhImage *depthImage, PhSemaphore *pWait, PhSemaphore *pSignal, MVPData *pMVP)
+static PhStatus _draw_submesh(PhDeviceHandle device, VkCommandBuffer buffer, PhPipeline *pipeline, PhPipeline **ppBound,
+                              PhMesh *mesh, uint32_t subMeshIndex, PushData *pPushData)
+{
+    PhSubMesh  *sub = &mesh->subMeshes.data[subMeshIndex];
+    PhMaterial *mat = &mesh->materials.data[sub->materialHandle];
+
+    if (*ppBound != pipeline)
+    {
+        vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
+        *ppBound = pipeline;
+    }
+
+    PhDescriptorSet *pSet;
+    PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, mat->descriptorHandle, (void **)&pSet));
+    vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 0, 1, pSet, 0, NULL);
+
+    glm_vec4_copy(mat->baseColorFactor, pPushData->baseColorFactor);
+    pPushData->metallicFactor  = mat->metallicFactor;
+    pPushData->roughnessFactor = mat->roughnessFactor;
+    pPushData->alphaCutoff     = mat->alphaCutoff;
+    pPushData->alphaMode       = (uint32_t)mat->alphaMode;
+    vkCmdPushConstants(buffer, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushData), pPushData);
+    vkCmdDrawIndexed(buffer, sub->numIndices, 1, sub->indicesHandle, 0, 0);
+    return PH_SUCCESS;
+}
+
+typedef struct BlendDraw {
+    uint32_t subMesh;
+    float    distanceSq;
+} BlendDraw;
+
+static int _blend_draw_far_first(const void *a, const void *b)
+{
+    float da = ((const BlendDraw *)a)->distanceSq;
+    float db = ((const BlendDraw *)b)->distanceSq;
+    return (da < db) - (da > db);
+}
+
+PhStatus renderTriangle(PhDeviceHandle device, ScenePipelines *pipelines, PhMesh *mesh, PhImage *image, PhImage *depthImage, PhSemaphore *pWait, PhSemaphore *pSignal, MVPData *pMVP)
 {
     PhCommandBuffer buffer = { 0 };
     uint32_t imageIndex = 0;
@@ -512,8 +562,6 @@ PhStatus renderTriangle(PhDeviceHandle device, PhPipeline *pipeline, PhMesh *mes
 
     vkCmdBeginRendering(buffer, &renderingInfo);
 
-    vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
-
     VkViewport viewport = {
         .x        = 0.0f,
         .y        = 0.0f,
@@ -531,21 +579,35 @@ PhStatus renderTriangle(PhDeviceHandle device, PhPipeline *pipeline, PhMesh *mes
     vkCmdBindVertexBuffers(buffer, 0, 1, &mesh->gpuVertexBuffer.buffer, &offset);
     vkCmdBindIndexBuffer(buffer, mesh->gpuIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
 
+    /* Opaque and alpha-tested surfaces first, then blended ones from far to near so
+     * each blends over what's behind it. Distances are to submesh bounds centres. */
+    PhPipeline *bound      = NULL;
+    BlendDraw  *blendDraws = malloc(sizeof(BlendDraw) * (mesh->subMeshes.len ? mesh->subMeshes.len : 1));
+    uint32_t    blendCount = 0;
+    PH_CHECK_OR_RETURN(PH_LOG_ERROR, blendDraws != NULL, PH_ERR_OUT_OF_MEMORY);
+
     for (uint32_t s = 0; s < mesh->subMeshes.len; s++)
     {
         PhSubMesh  *sub = &mesh->subMeshes.data[s];
         PhMaterial *mat = &mesh->materials.data[sub->materialHandle];
-
-        PhDescriptorSet *pSet;
-        PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(device, mat->descriptorHandle, (void **)&pSet));
-        vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout, 0, 1, pSet, 0, NULL);
-
-        glm_vec4_copy(mat->baseColorFactor, pushData.baseColorFactor);
-        pushData.metallicFactor  = mat->metallicFactor;
-        pushData.roughnessFactor = mat->roughnessFactor;
-        vkCmdPushConstants(buffer, pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushData), &pushData);
-        vkCmdDrawIndexed(buffer, sub->numIndices, 1, sub->indicesHandle, 0, 0);
+        if (mat->alphaMode == PH_ALPHA_MODE_BLEND)
+        {
+            vec3 center;
+            glm_vec3_center(sub->boundsMin, sub->boundsMax, center);
+            blendDraws[blendCount++] = (BlendDraw){
+                .subMesh    = s,
+                .distanceSq = glm_vec3_distance2(center, pMVP->mvp.cameraPosition),
+            };
+            continue;
+        }
+        PhPipeline *pipeline = mat->doubleSided ? &pipelines->opaqueTwoSided : &pipelines->opaque;
+        PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, pipeline, &bound, mesh, s, &pushData));
     }
+
+    qsort(blendDraws, blendCount, sizeof(BlendDraw), _blend_draw_far_first);
+    for (uint32_t i = 0; i < blendCount; i++)
+        PH_CHECK(PH_LOG_ERROR, _draw_submesh(device, buffer, &pipelines->blend, &bound, mesh, blendDraws[i].subMesh, &pushData));
+    free(blendDraws);
 
     vkCmdEndRendering(buffer);
     PH_VK_CHECK(PH_LOG_ERROR, vkEndCommandBuffer(buffer));
@@ -582,7 +644,7 @@ int main(void) {
     PhShaderModule shadowShader                 = { 0 };
     PhPipeline shadowPipeline                   = { 0 };
     PhGraphicsPipelineOptions pipelineOptions   = PH_PIPELINE_OPTIONS_DEFAULT;
-    PhPipeline pipeline                         = { 0 };
+    ScenePipelines pipelines                    = { 0 };
     PhImage presentImage                        = { 0 };
     PhPerFrameResourceHandle depthImageHandle   = 0;
     PhMesh  mesh                                = { 0 };
@@ -674,7 +736,23 @@ int main(void) {
     pipelineOptions.colorAttachmentCount    = 1;
     pipelineOptions.pColorBlendAttachments  = &blendAttachment;
 
-    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, pipelineOptions, &pipeline));
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, pipelineOptions, &pipelines.opaque));
+
+    pipelineOptions.rasterStateInfo.cullMode = VK_CULL_MODE_NONE;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, pipelineOptions, &pipelines.opaqueTwoSided));
+
+    /* Straight (non-premultiplied) alpha, as glTF specifies. */
+    PhColorBlendAttachmentOptions alphaBlend = blendAttachment;
+    alphaBlend.blendEnable         = VK_TRUE;
+    alphaBlend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    alphaBlend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    alphaBlend.colorBlendOp        = VK_BLEND_OP_ADD;
+    alphaBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    alphaBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    alphaBlend.alphaBlendOp        = VK_BLEND_OP_ADD;
+    pipelineOptions.pColorBlendAttachments            = &alphaBlend;
+    pipelineOptions.stencilStateInfo.depthWriteEnable = VK_FALSE;
+    PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, pipelineOptions, &pipelines.blend));
     PH_CHECK(PH_LOG_ERROR, ph_device_create_staging_buffer(chosenDevice, 1024*1024*256));
     PH_CHECK(PH_LOG_ERROR, ph_mesh_create_from_file(chosenDevice, ASSET_DIR "/sponza/main_sponza/NewSponza_Main_glTF_003.gltf", &mesh));
 
@@ -700,7 +778,7 @@ int main(void) {
     PH_CHECK(PH_LOG_ERROR, ph_create_graphics_pipeline(chosenDevice, shadowOptions, &shadowPipeline));
     PH_CHECK(PH_LOG_ERROR, renderShadowMap(chosenDevice, &shadowPipeline, &mesh, &mvp));
 
-    PH_CHECK(PH_LOG_ERROR, initMVP(chosenDevice, &pipeline, &mesh, &mvp));
+    PH_CHECK(PH_LOG_ERROR, initMVP(chosenDevice, &pipelines.opaque, &mesh, &mvp));
 
 
     while(!ph_window_should_close(hWindow))
@@ -717,7 +795,7 @@ int main(void) {
         PH_CHECK(PH_LOG_ERROR, ph_device_per_frame_get(chosenDevice, depthImageHandle, (void **)&pDepthImage));
         PH_CHECK(PH_LOG_ERROR, ph_device_camera_view_get(chosenDevice, mvp.mvp.view));
         PH_CHECK(PH_LOG_ERROR, updateMVP(chosenDevice, &mvp, frameIdx));
-        PH_CHECK(PH_LOG_ERROR, renderTriangle(chosenDevice, &pipeline, &mesh, &presentImage, pDepthImage, &presentImage.readySemaphore, &renderSemaphore, &mvp));
+        PH_CHECK(PH_LOG_ERROR, renderTriangle(chosenDevice, &pipelines, &mesh, &presentImage, pDepthImage, &presentImage.readySemaphore, &renderSemaphore, &mvp));
         PH_CHECK(PH_LOG_ERROR, ph_device_present(chosenDevice, &renderSemaphore, 1UL));
         ph_window_poll_events(hWindow);
 

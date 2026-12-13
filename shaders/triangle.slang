@@ -19,8 +19,13 @@ struct PushData
     float4 baseColorFactor;
     float metallicFactor;
     float roughnessFactor;
-    float2 _pad;
+    float alphaCutoff;
+    uint alphaMode;
 };
+
+static const uint ALPHA_MODE_OPAQUE = 0;
+static const uint ALPHA_MODE_MASK = 1;
+static const uint ALPHA_MODE_BLEND = 2;
 
 [[vk::push_constant]]
 PushData pushData;
@@ -113,19 +118,37 @@ float3 tonemapACES(float3 x)
 }
 
 [shader("fragment")]
-float4 fragMain(VertexOutput input)
+float4 fragMain(VertexOutput input, bool isFrontFace: SV_IsFrontFace)
     : SV_Target
 {
     Frame frame = *pushData.pFrame;
 
     float4 baseColor = baseColorTexture.Sample(input.texCoord) * pushData.baseColorFactor;
+    float opacity = baseColor.a;
+    if (pushData.alphaMode == ALPHA_MODE_MASK)
+    {
+        if (opacity < pushData.alphaCutoff)
+            discard;
+        opacity = 1.0;
+    }
+    else if (pushData.alphaMode == ALPHA_MODE_OPAQUE)
+    {
+        opacity = 1.0;
+    }
     // glTF packs roughness in G and metalness in B
     float4 mr = metallicRoughnessTexture.Sample(input.texCoord);
     float roughness = clamp(mr.g * pushData.roughnessFactor, 0.045, 1.0);
     float metallic = saturate(mr.b * pushData.metallicFactor);
 
+    // The projection flips Y, so outward faces rasterize as Vulkan back faces and the
+    // opaque pipeline culls Vulkan front faces. A front face here is therefore the
+    // inside of a double-sided surface: turn its normal around.
+    float3 geometricNormal = normalize(input.normal);
+    if (isFrontFace)
+        geometricNormal = -geometricNormal;
+
     // Tangent space -> world space normal
-    float3 N = normalize(input.normal);
+    float3 N = geometricNormal;
     float3 T = input.tangent.xyz - N * dot(N, input.tangent.xyz);
     T = dot(T, T) > 1e-8 ? normalize(T) : float3(0.0);
     float3 B = cross(N, T) * input.tangent.w;
@@ -149,7 +172,7 @@ float4 fragMain(VertexOutput input)
     float3 specular = F * distributionGGX(NdotH, alpha) * visibilitySmithGGX(NdotL, NdotV, alpha);
     float3 diffuse = (1.0 - F) * (1.0 - metallic) * baseColor.rgb / PI;
 
-    float shadow = NdotL > 0.0 ? sunVisibility(frame, input.worldPosition, normalize(input.normal), NdotL) : 0.0;
+    float shadow = NdotL > 0.0 ? sunVisibility(frame, input.worldPosition, geometricNormal, NdotL) : 0.0;
     float3 color = (diffuse + specular) * frame.sunColor.rgb * NdotL * shadow;
 
     // Constant ambient until there is image-based lighting
@@ -157,5 +180,5 @@ float4 fragMain(VertexOutput input)
     float3 ambientSpecular = f0 * (1.0 - roughness * 0.5);
     color += (ambientDiffuse + ambientSpecular) * frame.sunColor.w;
 
-    return float4(tonemapACES(color), 1.0);
+    return float4(tonemapACES(color), opacity);
 }
